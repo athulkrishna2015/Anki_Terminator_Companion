@@ -2,7 +2,7 @@
 
 All notable changes to the Anki Terminator Companion addon will be documented in this file.
 
-### Unreleased
+### December 04, 2026 (v1.9.4)
 - **Removed dead `thaw_duration_seconds` setting**: it was read/written by the config dialog but never used in any patch logic, so the "Thaw Duration after Query" control did nothing. Removed from `config.json`, the config dialog and the docs. (Existing installs may still have `"thaw_duration_seconds"` in their runtime `meta.json`; it is simply ignored.)
 - **Keep the latest AI answer in view (bug fix)**:
   - The earlier scroll fix only handled the document's `window.scrollY`. AI chat UIs scroll inside a nested `overflow-y` container, so `window.scrollTo` had no effect on the chat and a reloaded page still appeared to jump to the top.
