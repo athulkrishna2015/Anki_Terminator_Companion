@@ -8,6 +8,11 @@ All notable changes to the Anki Terminator Companion addon will be documented in
   - Scroll capture and restore now cover the window **and** every scrollable element on the page, and a capture that yields nothing falls back to scrolling to the bottom.
   - After a new generation finishes, the sidebar now scrolls to the bottom before the frozen snapshot is taken, so both the snapshot and the thawed page show the latest answer.
   - The reload button (R) now scrolls to the bottom once the reloaded page has painted, instead of leaving the user at the top.
+- **Reliable auto-paste + auto-send (bug fix)**:
+  - The companion was intercepting the target add-on's *own* clipboard-as-transport for sending. The target writes the card prompt to the system clipboard, then select-all + paste + click send on timers, then restores the old clipboard. The companion then replaced that clipboard content with a privacy-hinted `QMimeData` and scheduled a second restore 1500ms later. Under load that second restore could land before the target's paste, so the previous clipboard content was pasted instead of the card, and the send button (still empty/disabled) never fired. Only genuine copy-to-clipboard actions are intercepted now, never the target's send flow.
+  - A prompt sent while the sidebar was deep-frozen could have its JS lost on the `about:blank` -> real-page navigation. `auto_click_v2`/`auto_click_v4` now restore the deep-frozen page first and replay the send once `loadFinished` fires (with a 1500ms safety net).
+- **Deep idle memory free**: default `deep_freeze_seconds` raised `300` -> `600`; scroll position is captured before unload and restored after reload with a fall back to the bottom.
+- **Attach Card Media to AI** (new, opt-in `enable_card_media`, default off): extracts local images/video/audio/files referenced in the card HTML from `collection.media`, and best-effort attaches them to the AI composer via a file input or synthetic `drop`. Skips remote/`data:` URLs, missing files, path traversal, and files over 25 MB. Site-specific; fails silently.
 
 ### October 24, 2026 (v1.9.3)
 - **Gemini scroll-to-top after deep idle (bug fix)**:

@@ -31,6 +31,10 @@ class GeneralTab(QWidget):
         self.html_cleanup_chk.setChecked(self.config.get("enable_html_cleanup", True))
         self.html_cleanup_chk.setToolTip("Automatically strips HTML formatting from card fields before sending prompts to the AI (preserves LaTeX).")
 
+        self.card_media_chk = QCheckBox("Attach Card Media to AI")
+        self.card_media_chk.setChecked(self.config.get("enable_card_media", False))
+        self.card_media_chk.setToolTip("Best-effort: also attach images / video / audio / files embedded in the card to the AI composer (only works on AI sites that accept file uploads; needs restart of Anki). Off by default.")
+
         self.ai_hints_opt_chk = QCheckBox("Enable AI-Hints O(n) Regex Bypass Optimization")
         self.ai_hints_opt_chk.setChecked(self.config.get("enable_ai_hints_optimization", True))
         self.ai_hints_opt_chk.setToolTip("Speeds up card rendering by short-circuiting expensive AI-Hints clean regex scans when no hints are present.")
@@ -103,6 +107,7 @@ class GeneralTab(QWidget):
         group_layout.addWidget(self.adblocker_chk)
         group_layout.addWidget(self.css_chk)
         group_layout.addWidget(self.html_cleanup_chk)
+        group_layout.addWidget(self.card_media_chk)
         group_layout.addWidget(self.ai_hints_opt_chk)
         group_layout.addWidget(self.right_click_hints_chk)
         group_layout.addWidget(self.add_to_new_card_chk)
@@ -129,7 +134,7 @@ class GeneralTab(QWidget):
         self.deep_freeze_sb.setRange(0, 3600)
         self.deep_freeze_sb.setSingleStep(60)
         self.deep_freeze_sb.setSuffix(" seconds")
-        self.deep_freeze_sb.setValue(self.config.get("deep_freeze_seconds", 300))
+        self.deep_freeze_sb.setValue(self.config.get("deep_freeze_seconds", 600))
         self.deep_freeze_sb.setToolTip(
             "After the sidebar has been frozen this long, unload the page entirely so Chromium "
             "can release the renderer's memory. Thawing reloads the page. Set to 0 to disable."
@@ -154,6 +159,7 @@ class GeneralTab(QWidget):
             "enable_adblocker_optimization": self.adblocker_chk.isChecked(),
             "enable_css_optimization": self.css_chk.isChecked(),
             "enable_html_cleanup": self.html_cleanup_chk.isChecked(),
+            "enable_card_media": self.card_media_chk.isChecked(),
             "enable_ai_hints_optimization": self.ai_hints_opt_chk.isChecked(),
             "enable_right_click_hints_preservation": self.right_click_hints_chk.isChecked(),
             "enable_add_to_new_card": self.add_to_new_card_chk.isChecked(),

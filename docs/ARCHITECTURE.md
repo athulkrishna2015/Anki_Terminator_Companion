@@ -95,7 +95,7 @@ This is the largest patch (~1080 lines). It hooks:
 1. After page load completes, a 5-second timer starts
 2. If the sidebar is not hovered and not responding, it captures a screenshot (`webview.grab()`)
 3. The screenshot is shown in a `QLabel` overlay, and `QWebEnginePage.LifecycleState.Frozen` is set
-4. `schedule_deep_freeze()` arms a single-shot timer for `deep_freeze_seconds` (default 300s)
+4. `schedule_deep_freeze()` arms a single-shot timer for `deep_freeze_seconds` (default 600s)
 5. If that timer elapses while still not hovered/responding, `deep_freeze()` navigates the page to `about:blank` and stores the URL in `sidebar._deep_frozen_url`, letting Chromium free the renderer heap
 6. On hover, `thaw_sidebar()` calls `cancel_deep_freeze()`, sets lifecycle state back to `Active`, then `restore_deep_frozen_page()` puts the URL back
 7. Response monitoring polls `document.body.innerText.length` — after 3 stable checks (6s), freezing resumes
@@ -104,7 +104,7 @@ This is the largest patch (~1080 lines). It hooks:
 
 | Deep-freeze helper | Role |
 |---|---|
-| `_deep_freeze_seconds()` | Reads `deep_freeze_seconds`, clamped to ≥0; falls back to 300 on any error |
+| `_deep_freeze_seconds()` | Reads `deep_freeze_seconds`, clamped to ≥0; falls back to 600 on any error |
 | `schedule_deep_freeze(sidebar)` | Cancels any prior timer, then arms a new single-shot `QTimer` parented to the sidebar |
 | `cancel_deep_freeze(sidebar)` | Stops and deletes the pending timer (called first in `thaw_sidebar`, before the early return) |
 | `deep_freeze(sidebar)` | Unloads to `about:blank`; no-ops if hovered, responding, already blank, or the URL is invalid. Stores the URL only *after* `setUrl` succeeds, so a failed navigation can't leave a stale URL that reloads on every thaw |

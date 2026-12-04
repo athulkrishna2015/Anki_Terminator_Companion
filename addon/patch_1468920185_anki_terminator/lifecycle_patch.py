@@ -4,6 +4,9 @@ from aqt.qt import *
 from ..logger import companion_logger
 import sys
 import json
+import os
+import re
+import base64
 
 def is_called_from_target_addon():
     try:
@@ -27,6 +30,82 @@ def is_called_from_restore_clipboard():
     except Exception:
         pass
     return False
+
+# The target add-on uses the system clipboard as a *transport* for the card
+# prompt: it writes the card text, then select-all + paste + click send on
+# timers, then restores the old clipboard. Intercepting those writes replaces
+# the clipboard with our privacy-hinted QMimeData and schedules a second
+# restore 1500ms later. Under load that second restore can land before the
+# target's paste, so the user gets whatever was in the clipboard before, and
+# the send button (still empty/disabled) never fires.
+# Only intercept genuine copy-to-clipboard actions, never this send flow.
+_TARGET_SEND_FRAMES = frozenset({
+    "auto_click_v2", "auto_click_v3", "auto_click_v4",
+    "auto_click", "handle_load_finished",
+    "paste_from_clipboard", "paste_from_clipboard_02",
+    "webaction_select_all", "restore_clipboard", "send_prompts",
+})
+
+def is_called_from_target_send_flow():
+    try:
+        frame = sys._getframe(1)
+        while frame:
+            if frame.f_code.co_name in _TARGET_SEND_FRAMES:
+                return True
+            frame = frame.f_back
+    except Exception:
+        pass
+    return False
+
+# Card media references inside field HTML (<img>, <video>, <audio>, <source>, poster).
+_MEDIA_REF_RE = re.compile(r'''(?:src|poster)\s*=\s*(["'])(.*?)\1''', re.IGNORECASE)
+# Cap per-file size so a stray huge video can't blow up memory.
+_MEDIA_MAX_BYTES = 25 * 1024 * 1024
+
+def extract_card_media(html_text):
+    """Return base64 dicts for local media files referenced in card HTML.
+
+    Only files that actually live in the collection's media folder are
+    returned; remote URLs, data: URLs and missing files are skipped. Path
+    traversal outside the media folder is rejected.
+    """
+    out = []
+    if not isinstance(html_text, str):
+        return out
+    try:
+        import mimetypes
+        from urllib.parse import unquote
+        media_dir = mw.col.media.dir()
+        media_root = os.path.abspath(media_dir)
+    except Exception:
+        return out
+    for match in _MEDIA_REF_RE.finditer(html_text):
+        try:
+            raw = unquote(match.group(2).strip())
+            if not raw or raw.startswith(("http://", "https://", "data:", "qrc:", "file://")):
+                continue
+            name = raw.split("?", 1)[0].split("#", 1)[0].lstrip("/")
+            if not name:
+                continue
+            path = os.path.abspath(os.path.join(media_root, name))
+            if os.path.commonpath([path, media_root]) != media_root:
+                continue
+            if not os.path.isfile(path):
+                continue
+            size = os.path.getsize(path)
+            if size == 0 or size > _MEDIA_MAX_BYTES:
+                continue
+            with open(path, "rb") as fh:
+                data = fh.read()
+            mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            out.append({
+                "name": os.path.basename(name),
+                "type": mime,
+                "data": base64.b64encode(data).decode("ascii"),
+            })
+        except Exception:
+            continue
+    return out
 
 def clone_mime_data(mime):
     if not mime:
@@ -91,7 +170,7 @@ def patch(dock_web_view_mod):
         def patched_setText(self, text, mode=None):
             cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
             if cfg.get("enable_clipboard_clearing", True) and is_called_from_target_addon():
-                if not is_called_from_restore_clipboard():
+                if not is_called_from_restore_clipboard() and not is_called_from_target_send_flow():
                     current_mime = self.mimeData()
                     backup = clone_mime_data(current_mime)
                     companion_logger.log(f"[Clipboard Patch] Intercepted prompt copy (len={len(text)}). Applying privacy hints and scheduling restore.")
@@ -114,7 +193,7 @@ def patch(dock_web_view_mod):
         def patched_setMimeData(self, mime_data, mode=None):
             cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
             if cfg.get("enable_clipboard_clearing", True) and is_called_from_target_addon() and mime_data.hasText():
-                if not is_called_from_restore_clipboard():
+                if not is_called_from_restore_clipboard() and not is_called_from_target_send_flow():
                     text = mime_data.text()
                     current_mime = self.mimeData()
                     backup = clone_mime_data(current_mime)
@@ -222,6 +301,7 @@ def patch(dock_web_view_mod):
         self._deep_frozen_url = None
         self._deep_frozen_scroll = None
         self._deep_restore_pending = False
+        self._deep_restore_callbacks = []
         self._scroll_bottom_after_load = False
         # Create static screenshot label overlaying the webview
         self.snapshot_label = QLabel(self)
@@ -471,6 +551,10 @@ def patch(dock_web_view_mod):
                     else:
                         scroll_to_bottom(self, delay=300)
                         companion_logger.log("[Lifecycle Patch] No saved scroll; scrolling to bottom after deep freeze.")
+                # Replay any prompt send that was held until this restore
+                # finished, otherwise its JS would have been lost on the
+                # about:blank -> real page navigation.
+                flush_deferred_sends(self)
                 # An explicit reload always resets scroll to the top; return
                 # to the bottom so the latest AI answer stays visible.
                 if getattr(self, "_scroll_bottom_after_load", False):
@@ -867,11 +951,22 @@ def patch(dock_web_view_mod):
     JS_RESTORE_SCROLL = r"""(function(payload) {
     try {
         var s = JSON.parse(payload);
+        var restored = false;
         window.scrollTo(0, s.win || 0);
+        if (s.win) restored = true;
         var els = document.querySelectorAll('*');
         for (var j = 0; j < s.els.length; j++) {
             var e = s.els[j];
-            if (els[e.i]) els[e.i].scrollTop = e.top;
+            if (els[e.i] && e.top > 0) { els[e.i].scrollTop = e.top; restored = true; }
+        }
+        if (!restored) {
+            // Nothing captured matched on reload -> bring latest content into
+            // view at the bottom rather than leaving the user at the top.
+            for (var k = 0; k < els.length; k++) {
+                var el = els[k]; var st = window.getComputedStyle(el);
+                if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 8) { el.scrollTop = el.scrollHeight; restored = true; }
+            }
+            window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
         }
     } catch (err) {}
 })"""
@@ -902,6 +997,89 @@ def patch(dock_web_view_mod):
         else:
             _do()
 
+    # Best-effort attachment of card media (images / video / audio / other
+    # files found in the card HTML) to the AI composer. Tries a file <input>
+    # first, then a synthetic `drop`. Site-specific; fails silently.
+    JS_ATTACH_MEDIA = r"""(function(payload) {
+    try {
+        var p = JSON.parse(payload);
+        var files = p.files || [];
+        if (!files.length) return;
+        var dt = new DataTransfer();
+        files.forEach(function(f) {
+            var bin = atob(f.data);
+            var arr = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            dt.items.add(new File([arr], f.name, { type: f.type || 'application/octet-stream' }));
+        });
+        if (!dt.files.length) return;
+        var inputs = document.querySelectorAll('input[type="file"]');
+        if (inputs.length) {
+            for (var k = 0; k < inputs.length; k++) {
+                try {
+                    inputs[k].files = dt.files;
+                    inputs[k].dispatchEvent(new Event('change', { bubbles: true }));
+                } catch (e) {}
+            }
+        } else {
+            var target = null;
+            try { target = p.selector ? document.querySelector(p.selector) : null; } catch (e) {}
+            if (!target) target = document.body;
+            if (target) target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }
+    } catch (err) {}
+})"""
+
+    def attach_card_media(sidebar, selector=None):
+        cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
+        if not cfg.get("enable_card_media", False):
+            return
+        files = getattr(sidebar, "_companion_card_media", None)
+        if not files:
+            return
+        try:
+            page = _sidebar_page(sidebar)
+            if page is None:
+                return
+            payload = {"files": files, "selector": selector or ""}
+            page.runJavaScript(JS_ATTACH_MEDIA + "(" + json.dumps(payload) + ");")
+            companion_logger.log(f"[Lifecycle Patch] Attached {len(files)} card media file(s) to AI composer.")
+        except Exception as e:
+            companion_logger.log(f"[Lifecycle Patch] card-media attach failed: {e}")
+
+    def flush_deferred_sends(sidebar):
+        """Replay sends that were held while a deep-frozen page was restored."""
+        callbacks = getattr(sidebar, "_deep_restore_callbacks", None)
+        if not callbacks:
+            return
+        sidebar._deep_restore_callbacks = []
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception as e:
+                companion_logger.log(f"[Lifecycle Patch] Deferred send failed: {e}")
+
+    def defer_send_until_restored(sidebar, original, args, kwargs):
+        """Hold a prompt send until after a pending deep-freeze restore.
+
+        While deep-frozen the page is at about:blank. Running the target's
+        send JS immediately after thaw means it executes on the page that is
+        navigating away and is silently lost -- the text stays pasted and the
+        user has to click send by hand.
+        """
+        if not getattr(sidebar, "_deep_frozen_url", None):
+            return False
+        restore_deep_frozen_page(sidebar)
+        callbacks = getattr(sidebar, "_deep_restore_callbacks", None)
+        if callbacks is None:
+            callbacks = []
+            sidebar._deep_restore_callbacks = callbacks
+        callbacks.append(lambda: original(sidebar, *args, **kwargs))
+        # Safety net: if loadFinished never arrives, do not lose the send.
+        QTimer.singleShot(1500, lambda: flush_deferred_sends(sidebar))
+        companion_logger.log("[Lifecycle Patch] Deferred prompt send until page restore completes.")
+        return True
+
     # Deep-idle helpers.
     # QWebEnginePage.LifecycleState.Frozen only suspends the page so it can resume
     # quickly -- it does NOT release the renderer heap. A long chat session keeps
@@ -913,9 +1091,9 @@ def patch(dock_web_view_mod):
     def _deep_freeze_seconds():
         try:
             cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
-            return max(0, int(cfg.get(DEEP_FREEZE_KEY, 300)))
+            return max(0, int(cfg.get(DEEP_FREEZE_KEY, 600)))
         except Exception:
-            return 300
+            return 600
 
     def _sidebar_page(sidebar):
         page = getattr(sidebar, "webpage", None)
@@ -1244,6 +1422,8 @@ def patch(dock_web_view_mod):
         
         def new_auto_click_v2(self, *args, **kwargs):
             self.is_responding = True
+            if defer_send_until_restored(self, original_auto_click_v2, args, kwargs):
+                return
             # Check if frozen BEFORE thawing
             was_frozen = hasattr(self, "snapshot_label") and self.snapshot_label.isVisible()
             
@@ -1259,6 +1439,23 @@ def patch(dock_web_view_mod):
                 return original_auto_click_v2(self, *args, **kwargs)
             
         dock_web_view_mod.ResizableWebView.auto_click_v2 = new_auto_click_v2
+
+    # auto_click_v4 drives Gemini/Google AI, Bing and Perplexity. It has the
+    # same deep-freeze race: its paste + send JS is silently lost if the page
+    # is still at about:blank when the target schedules it.
+    if hasattr(dock_web_view_mod.ResizableWebView, "auto_click_v4"):
+        original_auto_click_v4 = dock_web_view_mod.ResizableWebView.auto_click_v4
+
+        def new_auto_click_v4(self, *args, **kwargs):
+            selector = args[1] if len(args) > 1 else None
+            if defer_send_until_restored(self, original_auto_click_v4, args, kwargs):
+                QTimer.singleShot(500, lambda: attach_card_media(self, selector))
+                return
+            result = original_auto_click_v4(self, *args, **kwargs)
+            QTimer.singleShot(350, lambda: attach_card_media(self, selector))
+            return result
+
+        dock_web_view_mod.ResizableWebView.auto_click_v4 = new_auto_click_v4
 
     # Hook ResizableWebView handle_audio_state
     if hasattr(dock_web_view_mod.ResizableWebView, "handle_audio_state"):
@@ -1277,6 +1474,12 @@ def patch(dock_web_view_mod):
         original_set_last_text = dock_web_view_mod.ResizableWebView.set_last_text
         def patched_set_last_text(self, text):
             cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
+            if cfg.get("enable_card_media", False) and isinstance(text, str):
+                # Extract local media BEFORE stripping HTML for the AI prompt,
+                # so the files can be attached separately by the send patch.
+                self._companion_card_media = extract_card_media(text)
+            else:
+                self._companion_card_media = []
             if cfg.get("enable_html_cleanup", True) and isinstance(text, str):
                 text = clean_html_for_ai(text)
             return original_set_last_text(self, text)

@@ -130,7 +130,7 @@ The companion add-on introduces a dedicated settings dialog inside Anki's Add-on
    * **Enable AI-Hints Context Menu Preservation**: Toggles safety check when appending right-click selections.
    * **Send Multiple Fields to AI**: Toggles sending all non-empty fields instead of just the priority field (configurable in both companion config and original Terminator "Fields" tab).
    * **Thaw Duration after Query**: Configures the duration in seconds that Gemini stays Active before freezing back after clicking any prompt buttons.
-   * **Deep Idle Memory Free**: Configures how long the sidebar stays frozen before its page is unloaded entirely, letting Chromium release the renderer's memory. Freeing a long Gemini/ChatGPT conversation can reclaim roughly 1 GB of `QtWebEngineProcess` memory on a 7 GB machine. Default `300` seconds; set `0` to disable. Note that thawing after a deep idle reloads the page, so unsent composer text is discarded.
+   * **Deep Idle Memory Free**: Configures how long the sidebar stays frozen before its page is unloaded entirely, letting Chromium release the renderer's memory. Freeing a long Gemini/ChatGPT conversation can reclaim roughly 1 GB of `QtWebEngineProcess` memory on a 7 GB machine. Default `600` seconds; set `0` to disable. Note that thawing after a deep idle reloads the page, so unsent composer text is discarded.
 2. **Performance Logs**:
    * Lazy-loads the last 200 lines on open for fast startup.
    * Displays thread-safe, real-time diagnostic and performance events from the companion.
