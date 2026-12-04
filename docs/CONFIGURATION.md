@@ -25,7 +25,6 @@ This file ships with the addon and provides initial values for fresh installs.
     "show_donate_button": true,
     "search_engine": "Google",
     "custom_search_url": "https://www.google.com/search?q=",
-    "thaw_duration_seconds": 30,
     "deep_freeze_seconds": 600,
     "send_multiple_fields": false
 }
@@ -74,7 +73,6 @@ This file ships with the addon and provides initial values for fresh installs.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `thaw_duration_seconds` | `int` | `30` | How long (in seconds) the sidebar stays in Active (unfrozen) state after clicking an AI prompt button. Range: 5–300. |
 | `deep_freeze_seconds` | `int` | `600` | How long the sidebar stays frozen before its page is **unloaded entirely** (navigated to `about:blank`) so Chromium can release the renderer's memory. `0` disables the behaviour and keeps the previous snapshot-only freeze. Range: 0–3600. Values that are negative, non-numeric, or absent all fall back to `600`. See [Deep idle reclamation](#deep-idle-reclamation) below for the trade-offs. |
 | `send_multiple_fields` | `bool` | `false` | When enabled, concatenates all non-empty card fields as `FieldName: FieldValue` instead of sending only the priority field. |
 

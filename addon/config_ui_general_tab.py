@@ -120,16 +120,8 @@ class GeneralTab(QWidget):
         layout.addWidget(self.toolbar_group)
         layout.addWidget(self.search_group)
         
-        # Thaw Duration Form Layout
+        # Deep-idle duration form (nothing else to configure here)
         form_layout = QFormLayout()
-        self.thaw_sb = QSpinBox(self)
-        self.thaw_sb.setRange(5, 300)
-        self.thaw_sb.setSuffix(" seconds")
-        self.thaw_sb.setValue(self.config.get("thaw_duration_seconds", 30))
-        self.thaw_sb.setToolTip("The duration Gemini stays Active before freezing back after you press any AI button.")
-        
-        form_layout.addRow("Thaw Duration after Query:", self.thaw_sb)
-        
         self.deep_freeze_sb = QSpinBox(self)
         self.deep_freeze_sb.setRange(0, 3600)
         self.deep_freeze_sb.setSingleStep(60)
@@ -170,7 +162,6 @@ class GeneralTab(QWidget):
             "show_donate_button": self.show_donate_chk.isChecked(),
             "search_engine": self.search_engine_combo.currentText(),
             "custom_search_url": self.custom_search_edit.text(),
-            "thaw_duration_seconds": self.thaw_sb.value(),
             "deep_freeze_seconds": self.deep_freeze_sb.value(),
             "send_multiple_fields": self.send_multiple_chk.isChecked()
         }
