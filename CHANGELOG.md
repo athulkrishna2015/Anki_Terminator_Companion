@@ -2,6 +2,13 @@
 
 All notable changes to the Anki Terminator Companion addon will be documented in this file.
 
+### Unreleased
+- **Keep the latest AI answer in view (bug fix)**:
+  - The earlier scroll fix only handled the document's `window.scrollY`. AI chat UIs scroll inside a nested `overflow-y` container, so `window.scrollTo` had no effect on the chat and a reloaded page still appeared to jump to the top.
+  - Scroll capture and restore now cover the window **and** every scrollable element on the page, and a capture that yields nothing falls back to scrolling to the bottom.
+  - After a new generation finishes, the sidebar now scrolls to the bottom before the frozen snapshot is taken, so both the snapshot and the thawed page show the latest answer.
+  - The reload button (R) now scrolls to the bottom once the reloaded page has painted, instead of leaving the user at the top.
+
 ### October 24, 2026 (v1.9.3)
 - **Gemini scroll-to-top after deep idle (bug fix)**:
   - After a long idle the companion unloads the sidebar page to `about:blank` so Chromium frees the renderer's heap, then restores the original URL on the next thaw. Restoring reloaded the page from scratch, which reset the scroll position to the top — so the latest response (at the bottom) disappeared and the user had to scroll all the way down again.

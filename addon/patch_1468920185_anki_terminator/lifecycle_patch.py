@@ -3,6 +3,7 @@ from aqt import mw
 from aqt.qt import *
 from ..logger import companion_logger
 import sys
+import json
 
 def is_called_from_target_addon():
     try:
@@ -219,8 +220,9 @@ def patch(dock_web_view_mod):
         self._companion_monitor_running = False
         # Deep-freeze scroll preservation
         self._deep_frozen_url = None
-        self._deep_frozen_scroll_y = 0
+        self._deep_frozen_scroll = None
         self._deep_restore_pending = False
+        self._scroll_bottom_after_load = False
         # Create static screenshot label overlaying the webview
         self.snapshot_label = QLabel(self)
         self.snapshot_label.setScaledContents(True)
@@ -282,6 +284,9 @@ def patch(dock_web_view_mod):
 
         def handle_reload():
             capture_persistent_snapshot()
+            # A reload resets the scroll position to the top; bring the latest
+            # response back into view once the reloaded page has painted.
+            self._scroll_bottom_after_load = True
             # Reload page and clear history to prevent back/forward navigation
             self.webview.reload()
             if self.webview.history():
@@ -453,16 +458,25 @@ def patch(dock_web_view_mod):
                 else:
                     QTimer.singleShot(150, self.snapshot_label.hide)
             if success:
-                # If this load followed a deep freeze, restore the scroll
-                # position captured before the unload, so the latest response
-                # stays in view instead of jumping to the top of a reloaded page.
+                # If this load followed a deep freeze, restore the captured
+                # scroll (covering nested chat containers). With no captured
+                # state, fall back to the bottom where the latest answer is.
                 if getattr(self, "_deep_restore_pending", False):
                     self._deep_restore_pending = False
-                    saved_y = getattr(self, "_deep_frozen_scroll_y", 0)
-                    self._deep_frozen_scroll_y = 0
-                    if saved_y:
-                        QTimer.singleShot(300, lambda: self.webview.page().runJavaScript(f"window.scrollTo(0, {int(saved_y)});"))
-                        companion_logger.log(f"[Lifecycle Patch] Restored scroll position after deep freeze: {saved_y}px")
+                    saved = getattr(self, "_deep_frozen_scroll", None)
+                    self._deep_frozen_scroll = None
+                    if saved:
+                        restore_scroll(self, saved, delay=300)
+                        companion_logger.log("[Lifecycle Patch] Restored scroll position after deep freeze.")
+                    else:
+                        scroll_to_bottom(self, delay=300)
+                        companion_logger.log("[Lifecycle Patch] No saved scroll; scrolling to bottom after deep freeze.")
+                # An explicit reload always resets scroll to the top; return
+                # to the bottom so the latest AI answer stays visible.
+                if getattr(self, "_scroll_bottom_after_load", False):
+                    self._scroll_bottom_after_load = False
+                    scroll_to_bottom(self, delay=300)
+                    companion_logger.log("[Lifecycle Patch] Scrolled to bottom after reload.")
                 if not hasattr(self, "home_url") or not self.home_url:
                     self.home_url = self.webview.url().toString()
                     companion_logger.log(f"[Lifecycle Patch] Captured Home URL: {self.home_url}")
@@ -816,6 +830,78 @@ def patch(dock_web_view_mod):
             companion_logger.log("[Lifecycle Patch] Progress finished (100%). Hiding progress bar.")
             sidebar.progress_bar.hide()
 
+    # Gemini/AI chat UIs scroll inside a nested overflow container, not the
+    # document. window.scrollY / window.scrollTo cannot see or move that
+    # container, which is why a reloaded page appeared to jump to the top even
+    # when the window scroll was "correctly" restored. These helpers cover both.
+    JS_SCROLL_BOTTOM = r"""
+(function() {
+    var els = document.querySelectorAll('*');
+    for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var st = window.getComputedStyle(el);
+        if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 8) {
+            el.scrollTop = el.scrollHeight;
+        }
+    }
+    window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
+    return true;
+})();
+"""
+
+    JS_CAPTURE_SCROLL = r"""
+(function() {
+    var s = {win: (window.pageYOffset || document.documentElement.scrollTop || 0), els: []};
+    var els = document.querySelectorAll('*');
+    for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var st = window.getComputedStyle(el);
+        if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 8) {
+            s.els.push({i: i, top: el.scrollTop});
+        }
+    }
+    return JSON.stringify(s);
+})();
+"""
+
+    JS_RESTORE_SCROLL = r"""(function(payload) {
+    try {
+        var s = JSON.parse(payload);
+        window.scrollTo(0, s.win || 0);
+        var els = document.querySelectorAll('*');
+        for (var j = 0; j < s.els.length; j++) {
+            var e = s.els[j];
+            if (els[e.i]) els[e.i].scrollTop = e.top;
+        }
+    } catch (err) {}
+})"""
+
+    def scroll_to_bottom(sidebar, delay=0):
+        def _do():
+            try:
+                page = _sidebar_page(sidebar)
+                if page is not None:
+                    page.runJavaScript(JS_SCROLL_BOTTOM)
+            except Exception as e:
+                companion_logger.log(f"[Lifecycle Patch] scroll-to-bottom failed: {e}")
+        if delay:
+            QTimer.singleShot(delay, _do)
+        else:
+            _do()
+
+    def restore_scroll(sidebar, payload, delay=0):
+        def _do():
+            try:
+                page = _sidebar_page(sidebar)
+                if page is not None:
+                    page.runJavaScript(JS_RESTORE_SCROLL + "(" + json.dumps(payload) + ");")
+            except Exception as e:
+                companion_logger.log(f"[Lifecycle Patch] restore-scroll failed: {e}")
+        if delay:
+            QTimer.singleShot(delay, _do)
+        else:
+            _do()
+
     # Deep-idle helpers.
     # QWebEnginePage.LifecycleState.Frozen only suspends the page so it can resume
     # quickly -- it does NOT release the renderer heap. A long chat session keeps
@@ -866,12 +952,14 @@ def patch(dock_web_view_mod):
             # page can be scrolled back to where the user left it instead of
             # jumping to the top (which hid the latest response behind a
             # reloaded page).
-            def do_unload(scroll_y):
+            def do_unload(scroll_state):
                 try:
-                    try:
-                        sidebar._deep_frozen_scroll_y = int(scroll_y) if scroll_y is not None else 0
-                    except (TypeError, ValueError):
-                        sidebar._deep_frozen_scroll_y = 0
+                    # Keep the full JSON scroll state (window + nested chat
+                    # containers). An empty result means the capture failed, so
+                    # restore will fall back to scrolling to the bottom.
+                    sidebar._deep_frozen_scroll = (
+                        scroll_state if isinstance(scroll_state, str) and scroll_state else None
+                    )
                     sidebar._deep_restore_pending = True
                     # Flag the navigation first: the sidebar's own loadStarted/
                     # loadFinished handlers hide the snapshot and re-schedule a
@@ -901,10 +989,10 @@ def patch(dock_web_view_mod):
                 do_unload(val)
 
             try:
-                page.runJavaScript("window.scrollY || document.documentElement.scrollTop || 0;", _cb)
+                page.runJavaScript(JS_CAPTURE_SCROLL, _cb)
             except Exception:
-                _cb(0)
-            QTimer.singleShot(2000, lambda: _cb(0))
+                _cb(None)
+            QTimer.singleShot(2000, lambda: _cb(None))
         except Exception as e:
             companion_logger.log(f"[Lifecycle Patch] Deep freeze failed: {e}")
 
@@ -1083,7 +1171,11 @@ def patch(dock_web_view_mod):
                     if sidebar.stable_checks >= 3:
                         sidebar.is_responding = False
                         stop_response_monitoring(sidebar)
-                        freeze_sidebar(sidebar)
+                        # A new answer is appended at the bottom of the chat.
+                        # Bring it into view before the snapshot is taken, so
+                        # the frozen view and the thawed page both show it.
+                        scroll_to_bottom(sidebar)
+                        QTimer.singleShot(250, lambda: freeze_sidebar(sidebar))
                     else:
                         QTimer.singleShot(2000, check_response_progress)
                 except Exception:
