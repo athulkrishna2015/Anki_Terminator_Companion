@@ -933,6 +933,108 @@ def patch(dock_web_view_mod):
 })();
 """
 
+    # After a generation the answer grows at the BOTTOM of the container.
+    # Scrolling once at the end is not enough: Gemini lays the streamed text
+    # out progressively, so a single scroll lands mid-message, and the freeze
+    # snapshot then captures that mid/top position -- which the user reads as
+    # "jumped to top". Keep pinning to the bottom for a short window.
+    JS_KEEP_AT_BOTTOM = r"""
+(function() {
+    function scroll() {
+        var els = document.querySelectorAll('*');
+        for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            var st = window.getComputedStyle(el);
+            if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 8) {
+                el.scrollTop = el.scrollHeight;
+            }
+        }
+        window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
+    }
+    scroll();
+    // A new call supersedes any pin left over from an earlier generation.
+    try { if (window.__ankiCompanionKeepBottom) window.__ankiCompanionKeepBottom.stop(); } catch (err) {}
+
+    function findMainScroller() {
+        var best = null;
+        var bestRange = -1;
+        var all = document.querySelectorAll('*');
+        for (var i = 0; i < all.length; i++) {
+            var e = all[i];
+            var st = window.getComputedStyle(e);
+            var range = e.scrollHeight - e.clientHeight;
+            if (/(auto|scroll)/.test(st.overflowY) && range > 8 && range > bestRange) {
+                best = e;
+                bestRange = range;
+            }
+        }
+        return best;
+    }
+
+    var main = findMainScroller() || document.body;
+    var stopped = false;
+    var scheduled = false;
+    var ro = null;
+    var mo = null;
+    var iv = null;
+    var timeout = null;
+
+    function scheduleScroll() {
+        if (stopped || scheduled) return;
+        scheduled = true;
+        var run = function() { scheduled = false; if (!stopped) scroll(); };
+        if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+        else setTimeout(run, 50);
+    }
+
+    function stop() {
+        if (stopped) return;
+        stopped = true;
+        try { if (ro) ro.disconnect(); } catch (err) {}
+        try { if (mo) mo.disconnect(); } catch (err) {}
+        try { if (iv) clearInterval(iv); } catch (err) {}
+        try { if (timeout) clearTimeout(timeout); } catch (err) {}
+        try { window.removeEventListener('wheel', onUserScroll, true); } catch (err) {}
+        try { window.removeEventListener('touchmove', onUserScroll, true); } catch (err) {}
+        try { window.removeEventListener('keydown', onUserScroll, true); } catch (err) {}
+        try {
+            if (window.__ankiCompanionKeepBottom && window.__ankiCompanionKeepBottom.stop === stop) {
+                window.__ankiCompanionKeepBottom = null;
+            }
+        } catch (err) {}
+    }
+
+    // Never fight a deliberate attempt to read earlier content.
+    function onUserScroll(e) {
+        if (e.type === 'wheel' && e.deltaY < 0) stop();
+        else if (e.type === 'touchmove') stop();
+        else if (e.type === 'keydown' && (e.key === 'PageUp' || e.key === 'Home' || e.key === 'ArrowUp' || e.key === ' ')) stop();
+    }
+
+    window.__ankiCompanionKeepBottom = { stop: stop };
+    try { window.addEventListener('wheel', onUserScroll, true); } catch (err) {}
+    try { window.addEventListener('touchmove', onUserScroll, true); } catch (err) {}
+    try { window.addEventListener('keydown', onUserScroll, true); } catch (err) {}
+
+    // Content growth does not necessarily resize the fixed-height chat
+    // container, so a ResizeObserver alone can miss it. Observe DOM mutations
+    // as well, and poll as a final fallback.
+    try {
+        ro = new ResizeObserver(function() { scheduleScroll(); });
+        ro.observe(main);
+    } catch (err) {}
+    try {
+        if (window.MutationObserver && document.body) {
+            mo = new MutationObserver(function() { scheduleScroll(); });
+            mo.observe(document.body, { childList: true, subtree: true, characterData: true });
+        }
+    } catch (err) {}
+    iv = setInterval(function() { if (!stopped) scroll(); }, 500);
+    timeout = setTimeout(stop, 10000);
+    return true;
+})();
+"""
+
     JS_CAPTURE_SCROLL = r"""
 (function() {
     var s = {win: (window.pageYOffset || document.documentElement.scrollTop || 0), els: []};
@@ -970,6 +1072,19 @@ def patch(dock_web_view_mod):
         }
     } catch (err) {}
 })"""
+
+    def keep_at_bottom(sidebar, delay=0):
+        def _do():
+            try:
+                page = _sidebar_page(sidebar)
+                if page is not None:
+                    page.runJavaScript(JS_KEEP_AT_BOTTOM)
+            except Exception as e:
+                companion_logger.log(f"[Lifecycle Patch] keep-at-bottom failed: {e}")
+        if delay:
+            QTimer.singleShot(delay, _do)
+        else:
+            _do()
 
     def scroll_to_bottom(sidebar, delay=0):
         def _do():
@@ -1349,11 +1464,15 @@ def patch(dock_web_view_mod):
                     if sidebar.stable_checks >= 3:
                         sidebar.is_responding = False
                         stop_response_monitoring(sidebar)
-                        # A new answer is appended at the bottom of the chat.
-                        # Bring it into view before the snapshot is taken, so
-                        # the frozen view and the thawed page both show it.
-                        scroll_to_bottom(sidebar)
-                        QTimer.singleShot(250, lambda: freeze_sidebar(sidebar))
+                        # A new answer is appended at the BOTTOM of the chat.
+                        # Keep pinning scroll there while the streamed content
+                        # settles, then freeze -- the snapshot therefore shows
+                        # the latest answer, not the top of the page.
+                        keep_at_bottom(sidebar)
+                        QTimer.singleShot(400, lambda: scroll_to_bottom(sidebar))
+                        QTimer.singleShot(1100, lambda: scroll_to_bottom(sidebar))
+                        QTimer.singleShot(1700, lambda: freeze_sidebar(sidebar))
+                        companion_logger.log("[Lifecycle Patch] Pinned scroll to bottom after generation; latest answer kept in view.")
                     else:
                         QTimer.singleShot(2000, check_response_progress)
                 except Exception:
