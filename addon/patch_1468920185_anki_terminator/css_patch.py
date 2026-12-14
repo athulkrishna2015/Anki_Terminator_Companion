@@ -1,4 +1,3 @@
-import importlib
 from aqt import mw
 from aqt.qt import *
 from ..logger import companion_logger
@@ -6,6 +5,8 @@ from ..logger import companion_logger
 def inject_gemini_performance_css(page: QWebEnginePage):
     performance_js = """
 (function() {
+    if (!document.head) return;
+    if (document.getElementById('anki-performance-optimizer')) return;
     const style = document.createElement('style');
     style.id = 'anki-performance-optimizer';
     style.textContent = `
@@ -39,9 +40,11 @@ def patch(dock_web_view_mod):
         if not config.get("enable_css_optimization", True):
             return
 
-        # Companion optimization for Gemini
+        # Companion optimization for Gemini-family providers. Google_Bard is
+        # the original name; the currently active Gemini entry is
+        # Google_AI_mode, which the previous literal check missed entirely.
         addon_config = mw.addonManager.getConfig(target_addon_id)
-        if addon_config and addon_config.get("now_AI_type") == "Google_Bard":
+        if addon_config and addon_config.get("now_AI_type") in ("Google_Bard", "Google_AI_mode"):
             inject_gemini_performance_css(self.webpage)
 
     dock_web_view_mod.ResizableWebView.inject_javascript = patched_inject

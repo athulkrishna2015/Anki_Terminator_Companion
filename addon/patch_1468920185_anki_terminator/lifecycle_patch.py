@@ -7,6 +7,7 @@ import json
 import os
 import re
 import base64
+import time
 
 def is_called_from_target_addon():
     try:
@@ -76,7 +77,9 @@ def extract_card_media(html_text):
         import mimetypes
         from urllib.parse import unquote
         media_dir = mw.col.media.dir()
-        media_root = os.path.abspath(media_dir)
+        # realpath (not abspath) so a symlink inside the media folder cannot
+        # smuggle a file from outside it into an AI prompt.
+        media_root = os.path.realpath(media_dir)
     except Exception:
         return out
     for match in _MEDIA_REF_RE.finditer(html_text):
@@ -87,7 +90,7 @@ def extract_card_media(html_text):
             name = raw.split("?", 1)[0].split("#", 1)[0].lstrip("/")
             if not name:
                 continue
-            path = os.path.abspath(os.path.join(media_root, name))
+            path = os.path.realpath(os.path.join(media_root, name))
             if os.path.commonpath([path, media_root]) != media_root:
                 continue
             if not os.path.isfile(path):
@@ -202,7 +205,9 @@ def patch(dock_web_view_mod):
                     
                     private_mime = create_private_mime_data(text)
                     for fmt in mime_data.formats():
-                        if fmt not in ["text/plain", "text/html", "x-kde-passwordManagerHint", "ExcludeClipboardContentFromMonitorProcessing"]:
+                        # Preserve rich formats (incl. text/html) so a paste
+                        # inside the privacy window keeps its formatting.
+                        if fmt not in ["text/plain", "x-kde-passwordManagerHint", "ExcludeClipboardContentFromMonitorProcessing"]:
                             private_mime.setData(fmt, mime_data.data(fmt))
                             
                     if mode is None:
@@ -297,6 +302,12 @@ def patch(dock_web_view_mod):
         self.stable_checks = 0
         self.is_hovered = False
         self._companion_monitor_running = False
+        self._companion_monitor_started_at = 0.0
+        self._companion_monitor_zero_checks = 0
+        self._companion_last_height = 0
+        self._companion_last_scroll_ratio = None
+        self._companion_last_scroll_ch = 0
+        self._companion_last_scroll_range = 0
         # Deep-freeze scroll preservation
         self._deep_frozen_url = None
         self._deep_frozen_scroll = None
@@ -357,6 +368,10 @@ def patch(dock_web_view_mod):
                 try:
                     pixmap = self.webview.grab()
                     if not pixmap.isNull() and pixmap.height() > 10:
+                        try:
+                            pixmap.setDevicePixelRatio(self.webview.devicePixelRatioF())
+                        except Exception:
+                            pass
                         self.snapshot_label.setPixmap(pixmap)
                         self.snapshot_label.setGeometry(self.webview.geometry())
                         companion_logger.log("[Lifecycle Patch] Pre-captured snapshot for persistent view.")
@@ -364,13 +379,16 @@ def patch(dock_web_view_mod):
 
         def handle_reload():
             capture_persistent_snapshot()
-            # A reload resets the scroll position to the top; bring the latest
-            # response back into view once the reloaded page has painted.
-            self._scroll_bottom_after_load = True
-            # Reload page and clear history to prevent back/forward navigation
-            self.webview.reload()
-            if self.webview.history():
-                self.webview.history().clear()
+
+            def _do_reload():
+                # Reload page and clear history to prevent back/forward navigation
+                self.webview.reload()
+                if self.webview.history():
+                    self.webview.history().clear()
+
+            # Preserve the current reading position across the reload instead
+            # of resetting to the top (or forcing the bottom).
+            reload_preserving_scroll(self, _do_reload)
                 
         def handle_home():
             capture_persistent_snapshot()
@@ -513,7 +531,8 @@ def patch(dock_web_view_mod):
                             child.show = lambda: None
                             child._companion_hidden = True
                 sidebar._logged_loading_hide = True
-            except: pass
+            except Exception as e:
+                companion_logger.log(f"[Lifecycle Patch] hide_original_loading failed: {e}")
             
         hide_original_loading(self)
         QTimer.singleShot(2000, lambda: hide_original_loading(self))
@@ -529,27 +548,51 @@ def patch(dock_web_view_mod):
                 self._companion_deep_unload = False
                 companion_logger.log("[Lifecycle Patch] Deep-idle unload finished; keeping frozen snapshot visible.")
                 return
+            was_restore = bool(getattr(self, "_deep_restore_pending", False))
             if hasattr(self, "snapshot_label"):
                 # Delay hiding to ensure page is actually painted. After a deep
-                # freeze restore we also need the scroll position to be back in
-                # place first, otherwise the user briefly sees the top of the page.
-                if getattr(self, "_deep_restore_pending", False):
-                    QTimer.singleShot(400, self.snapshot_label.hide)
+                # freeze restore we also need scroll restoration (including its
+                # retries for a slowly-booting SPA) to finish first, otherwise
+                # the user briefly sees the top of the page.
+                if was_restore:
+                    QTimer.singleShot(2600, self.snapshot_label.hide)
                 else:
                     QTimer.singleShot(150, self.snapshot_label.hide)
+            if not success:
+                if was_restore:
+                    # Do not leave a stale restore pending for the next load.
+                    self._deep_restore_pending = False
+                    self._deep_frozen_scroll = None
+                    flush_deferred_sends(self)
+                    companion_logger.log("[Lifecycle Patch] Deep-freeze restore load failed; pending state cleared.")
+                if getattr(self, "_scroll_bottom_after_load", False):
+                    self._scroll_bottom_after_load = False
+                return
             if success:
                 # If this load followed a deep freeze, restore the captured
                 # scroll (covering nested chat containers). With no captured
                 # state, fall back to the bottom where the latest answer is.
-                if getattr(self, "_deep_restore_pending", False):
+                # Retried because a chat SPA's real scroller may not exist yet
+                # at loadFinished+300ms, and gated on the loaded URL so a
+                # retry can never scroll an unrelated later navigation.
+                had_deferred = bool(getattr(self, "_deep_restore_callbacks", None))
+                if was_restore:
                     self._deep_restore_pending = False
                     saved = getattr(self, "_deep_frozen_scroll", None)
                     self._deep_frozen_scroll = None
+                    try:
+                        loaded_url = self.webview.url().toString()
+                    except Exception:
+                        loaded_url = None
                     if saved:
-                        restore_scroll(self, saved, delay=300)
+                        restore_scroll(self, saved, delay=300, expect_url=loaded_url)
+                        if not had_deferred:
+                            restore_scroll(self, saved, delay=900, expect_url=loaded_url)
+                            restore_scroll(self, saved, delay=1700, expect_url=loaded_url)
                         companion_logger.log("[Lifecycle Patch] Restored scroll position after deep freeze.")
                     else:
                         scroll_to_bottom(self, delay=300)
+                        scroll_to_bottom(self, delay=1000)
                         companion_logger.log("[Lifecycle Patch] No saved scroll; scrolling to bottom after deep freeze.")
                 # Replay any prompt send that was held until this restore
                 # finished, otherwise its JS would have been lost on the
@@ -560,6 +603,7 @@ def patch(dock_web_view_mod):
                 if getattr(self, "_scroll_bottom_after_load", False):
                     self._scroll_bottom_after_load = False
                     scroll_to_bottom(self, delay=300)
+                    scroll_to_bottom(self, delay=1000)
                     companion_logger.log("[Lifecycle Patch] Scrolled to bottom after reload.")
                 if not hasattr(self, "home_url") or not self.home_url:
                     self.home_url = self.webview.url().toString()
@@ -573,7 +617,9 @@ def patch(dock_web_view_mod):
             companion_logger.log("[Lifecycle Patch] Connected loadFinished signal for initial load freeze.")
 
         # Inject Browser Controls and Companion Config button
-        def inject_companion_button():
+        def inject_companion_button(attempt=0):
+            if hasattr(self, "companion_config_btn"):
+                return
             try:
                 # Find all buttons to locate settings and mnemonic buttons
                 buttons = self.findChildren(QPushButton)
@@ -605,6 +651,14 @@ def patch(dock_web_view_mod):
                             if btn.parentWidget() and btn.parentWidget().layout():
                                 btn.parentWidget().layout().removeWidget(btn)
 
+                # Slow construction may not have produced the buttons yet;
+                # retry a few times instead of silently never injecting.
+                if settings_btn is None and attempt < 5:
+                    QTimer.singleShot(500, lambda: inject_companion_button(attempt + 1))
+                    return
+                if settings_btn is None:
+                    companion_logger.log("[Lifecycle Patch] Settings button not found after retries; nav controls not injected.")
+
                 # 1. Inject Search Control next to Mnemonic button
                 if mnemonic_btn:
                     prompt_toolbar = mnemonic_btn.parentWidget()
@@ -628,14 +682,14 @@ def patch(dock_web_view_mod):
                         
                         # Style nav buttons exactly like config button
                         for btn in [self.btn_back, self.btn_forward, self.btn_reload, self.btn_home]:
-                            btn.setFixedSize(settings_btn.size())
+                            btn.setFixedSize((settings_btn.sizeHint() if settings_btn.size().isEmpty() else settings_btn.size()))
                             btn.setCursor(Qt.CursorShape.PointingHandCursor)
                             btn.setStyleSheet("QPushButton { margin: 1px; padding: 1px; font-weight: bold; color: #2196F3; }")
                             btn.setToolTip("Browser Navigation")
                         
                         self.companion_config_btn = QPushButton(" C ")
                         self.companion_config_btn.setToolTip("Terminator Companion Config")
-                        self.companion_config_btn.setFixedSize(settings_btn.size())
+                        self.companion_config_btn.setFixedSize((settings_btn.sizeHint() if settings_btn.size().isEmpty() else settings_btn.size()))
                         self.companion_config_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                         self.companion_config_btn.setStyleSheet("QPushButton { margin: 1px; padding: 1px; font-weight: bold; color: #2196F3; }")
                         
@@ -668,14 +722,14 @@ def patch(dock_web_view_mod):
                             from ..config_ui import show_config_dialog
                             
                             for btn in [self.btn_back, self.btn_forward, self.btn_reload, self.btn_home]:
-                                btn.setFixedSize(settings_btn.size())
+                                btn.setFixedSize((settings_btn.sizeHint() if settings_btn.size().isEmpty() else settings_btn.size()))
                                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                                 btn.setStyleSheet("QPushButton { margin: 1px; padding: 1px; font-weight: bold; color: #2196F3; }")
                                 btn.setToolTip("Browser Navigation")
                                 
                             self.companion_config_btn = QPushButton(" C ")
                             self.companion_config_btn.setToolTip("Terminator Companion Config")
-                            self.companion_config_btn.setFixedSize(settings_btn.size())
+                            self.companion_config_btn.setFixedSize((settings_btn.sizeHint() if settings_btn.size().isEmpty() else settings_btn.size()))
                             self.companion_config_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                             self.companion_config_btn.setStyleSheet("QPushButton { margin: 1px; padding: 1px; font-weight: bold; color: #2196F3; }")
                             
@@ -814,13 +868,17 @@ def patch(dock_web_view_mod):
                     if selected_ai == active_ai:
                         companion_logger.log(f"[AI Dropdown] Same AI '{selected_ai}' selected. Performing hard refresh...")
                         if hasattr(self, "webview") and self.webview:
-                            try:
-                                from aqt.qt import QWebEnginePage
-                                self.webview.triggerPageAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
-                            except Exception:
-                                self.webview.reload()
-                            if self.webview.history():
-                                self.webview.history().clear()
+                            def _do_hard_reload(_self=self):
+                                try:
+                                    from aqt.qt import QWebEnginePage
+                                    _self.webview.triggerPageAction(QWebEnginePage.WebAction.ReloadAndBypassCache)
+                                except Exception:
+                                    _self.webview.reload()
+                                if _self.webview.history():
+                                    _self.webview.history().clear()
+
+                            # Preserve the reading position across the refresh.
+                            reload_preserving_scroll(self, _do_hard_reload)
                     else:
                         companion_logger.log(f"[AI Dropdown] Changing AI to '{selected_ai}'...")
                         current_config["now_AI_type"] = selected_ai
@@ -873,6 +931,14 @@ def patch(dock_web_view_mod):
     def new_change_AI_type(self, update=True):
         original_change_AI_type(self, update=update)
         try:
+            # The captured home URL belongs to the previous provider; refresh
+            # it so the H (home) button does not navigate to a stale AI.
+            try:
+                current_url = self.webview.url().toString()
+                if current_url and current_url != "about:blank":
+                    self.home_url = current_url
+            except Exception:
+                pass
             config = mw.addonManager.getConfig(target_addon_id) or {}
             now_ai = config.get("now_AI_type", "Chat_GPT")
             icon = get_ai_icon(now_ai)
@@ -893,7 +959,12 @@ def patch(dock_web_view_mod):
             url_str = text if text.startswith(("http://", "https://")) else "https://" + text
         else:
             cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
-            custom_url = cfg.get("custom_search_url", "https://www.google.com/search?q=")
+            presets = {
+                "Google": "https://www.google.com/search?q=",
+                "DuckDuckGo": "https://duckduckgo.com/?q=",
+                "Bing": "https://www.bing.com/search?q=",
+            }
+            custom_url = presets.get(cfg.get("search_engine"), cfg.get("custom_search_url", "https://www.google.com/search?q="))
             import urllib.parse
             url_str = custom_url + urllib.parse.quote(text)
         sidebar.webview.load(QUrl(url_str))
@@ -920,14 +991,24 @@ def patch(dock_web_view_mod):
     # when the window scroll was "correctly" restored. These helpers cover both.
     JS_SCROLL_BOTTOM = r"""
 (function() {
+    // Scroll only the main chat pane (largest viewport) to the bottom.
+    // Scrolling every pane would destroy the user's place in nav/artifact lists,
+    // and getComputedStyle on every node thrashes style on large chat DOMs.
+    var best = null;
+    var bestH = -1;
+    var bestR = -1;
     var els = document.querySelectorAll('*');
     for (var i = 0; i < els.length; i++) {
         var el = els[i];
+        var range = el.scrollHeight - el.clientHeight;
+        if (!(range > 8)) continue;
         var st = window.getComputedStyle(el);
-        if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 8) {
-            el.scrollTop = el.scrollHeight;
+        if (!/(auto|scroll)/.test(st.overflowY)) continue;
+        if (el.clientHeight > bestH || (el.clientHeight === bestH && range > bestR)) {
+            best = el; bestH = el.clientHeight; bestR = range;
         }
     }
+    if (best) best.scrollTop = best.scrollHeight;
     window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
     return true;
 })();
@@ -941,14 +1022,8 @@ def patch(dock_web_view_mod):
     JS_KEEP_AT_BOTTOM = r"""
 (function() {
     function scroll() {
-        var els = document.querySelectorAll('*');
-        for (var i = 0; i < els.length; i++) {
-            var el = els[i];
-            var st = window.getComputedStyle(el);
-            if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 8) {
-                el.scrollTop = el.scrollHeight;
-            }
-        }
+        var main = findMainScroller();
+        if (main) main.scrollTop = main.scrollHeight;
         window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
     }
     scroll();
@@ -956,15 +1031,22 @@ def patch(dock_web_view_mod):
     try { if (window.__ankiCompanionKeepBottom) window.__ankiCompanionKeepBottom.stop(); } catch (err) {}
 
     function findMainScroller() {
+        // Main chat pane = scrollable element with the largest viewport
+        // (clientHeight), tie-broken by scroll range. Cheap range check first
+        // so getComputedStyle is only called for plausible candidates.
         var best = null;
+        var bestH = -1;
         var bestRange = -1;
         var all = document.querySelectorAll('*');
         for (var i = 0; i < all.length; i++) {
             var e = all[i];
-            var st = window.getComputedStyle(e);
             var range = e.scrollHeight - e.clientHeight;
-            if (/(auto|scroll)/.test(st.overflowY) && range > 8 && range > bestRange) {
+            if (!(range > 8)) continue;
+            var st = window.getComputedStyle(e);
+            if (!/(auto|scroll)/.test(st.overflowY)) continue;
+            if (e.clientHeight > bestH || (e.clientHeight === bestH && range > bestRange)) {
                 best = e;
+                bestH = e.clientHeight;
                 bestRange = range;
             }
         }
@@ -1041,9 +1123,11 @@ def patch(dock_web_view_mod):
     var els = document.querySelectorAll('*');
     for (var i = 0; i < els.length; i++) {
         var el = els[i];
+        var range = el.scrollHeight - el.clientHeight;
+        if (!(range > 8)) continue;
         var st = window.getComputedStyle(el);
-        if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 8) {
-            s.els.push({i: i, top: el.scrollTop});
+        if (/(auto|scroll)/.test(st.overflowY)) {
+            s.els.push({i: i, top: el.scrollTop, range: range, ch: el.clientHeight, ratio: el.scrollTop / range});
         }
     }
     return JSON.stringify(s);
@@ -1057,17 +1141,48 @@ def patch(dock_web_view_mod):
         window.scrollTo(0, s.win || 0);
         if (s.win) restored = true;
         var els = document.querySelectorAll('*');
+        function isScrollable(el) {
+            if (!el || !(el.scrollHeight - el.clientHeight > 8)) return false;
+            var st = window.getComputedStyle(el);
+            return /(auto|scroll)/.test(st.overflowY);
+        }
         for (var j = 0; j < s.els.length; j++) {
             var e = s.els[j];
-            if (els[e.i] && e.top > 0) { els[e.i].scrollTop = e.top; restored = true; }
+            if (typeof e.ratio === 'number' && e.ratio > 0) {
+                // DOM indices are meaningless after an SPA reload. Match the
+                // most similar scrollable element (viewport size + range)
+                // and apply the captured *ratio*, so it survives content that
+                // has grown or shrunk since capture.
+                var best = null;
+                var bestScore = Infinity;
+                for (var k2 = 0; k2 < els.length; k2++) {
+                    var cand = els[k2];
+                    if (!isScrollable(cand)) continue;
+                    var candRange = cand.scrollHeight - cand.clientHeight;
+                    var score = Math.abs(Math.log((candRange + 1) / ((e.range || 0) + 1))) + Math.abs(cand.clientHeight - (e.ch || 0)) / Math.max(1, e.ch || cand.clientHeight);
+                    if (score < bestScore) { best = cand; bestScore = score; }
+                }
+                if (best) {
+                    var br = best.scrollHeight - best.clientHeight;
+                    best.scrollTop = Math.round(e.ratio * br);
+                    restored = true;
+                }
+            } else if (els[e.i] && e.top > 0) {
+                // Legacy payload without ratio information.
+                els[e.i].scrollTop = e.top;
+                restored = true;
+            }
         }
         if (!restored) {
             // Nothing captured matched on reload -> bring latest content into
             // view at the bottom rather than leaving the user at the top.
+            var bestMain = null;
+            var bestH = -1;
             for (var k = 0; k < els.length; k++) {
-                var el = els[k]; var st = window.getComputedStyle(el);
-                if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight > el.clientHeight + 8) { el.scrollTop = el.scrollHeight; restored = true; }
+                var el = els[k];
+                if (isScrollable(el) && el.clientHeight > bestH) { bestMain = el; bestH = el.clientHeight; }
             }
+            if (bestMain) { bestMain.scrollTop = bestMain.scrollHeight; restored = true; }
             window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
         }
     } catch (err) {}
@@ -1086,6 +1201,46 @@ def patch(dock_web_view_mod):
         else:
             _do()
 
+    def reload_preserving_scroll(sidebar, do_reload):
+        """Capture scroll, then reload, restoring that position afterwards.
+
+        Reuses the deep-restore machinery: the captured state is restored by
+        on_initial_load (with retries). A capture that never returns falls
+        back to no saved state (bottom) after 1500ms rather than losing the
+        reload entirely.
+        """
+        page = _sidebar_page(sidebar)
+        done = {"v": False}
+
+        def _cb(state):
+            if done["v"]:
+                return
+            done["v"] = True
+            try:
+                sidebar._deep_frozen_scroll = state if isinstance(state, str) and state else None
+                sidebar._deep_restore_pending = True
+                sidebar._scroll_bottom_after_load = False
+            except Exception:
+                pass
+            do_reload()
+
+        if page is None:
+            _cb(None)
+            return
+        try:
+            page.runJavaScript(JS_CAPTURE_SCROLL, _cb)
+        except Exception:
+            _cb(None)
+        QTimer.singleShot(1500, lambda: _cb(None))
+
+    def stop_keep_at_bottom(sidebar):
+        try:
+            page = _sidebar_page(sidebar)
+            if page is not None:
+                page.runJavaScript("if (window.__ankiCompanionKeepBottom) window.__ankiCompanionKeepBottom.stop();")
+        except Exception:
+            pass
+
     def scroll_to_bottom(sidebar, delay=0):
         def _do():
             try:
@@ -1099,12 +1254,19 @@ def patch(dock_web_view_mod):
         else:
             _do()
 
-    def restore_scroll(sidebar, payload, delay=0):
+    def restore_scroll(sidebar, payload, delay=0, expect_url=None):
         def _do():
             try:
                 page = _sidebar_page(sidebar)
-                if page is not None:
-                    page.runJavaScript(JS_RESTORE_SCROLL + "(" + json.dumps(payload) + ");")
+                if page is None:
+                    return
+                if expect_url is not None:
+                    try:
+                        if page.url().toString() != expect_url:
+                            return
+                    except Exception:
+                        return
+                page.runJavaScript(JS_RESTORE_SCROLL + "(" + json.dumps(payload) + ");")
             except Exception as e:
                 companion_logger.log(f"[Lifecycle Patch] restore-scroll failed: {e}")
         if delay:
@@ -1164,34 +1326,73 @@ def patch(dock_web_view_mod):
 
     def flush_deferred_sends(sidebar):
         """Replay sends that were held while a deep-frozen page was restored."""
-        callbacks = getattr(sidebar, "_deep_restore_callbacks", None)
-        if not callbacks:
-            return
-        sidebar._deep_restore_callbacks = []
+        try:
+            callbacks = getattr(sidebar, "_deep_restore_callbacks", None)
+            if not callbacks:
+                return 0
+            sidebar._deep_restore_callbacks = []
+        except RuntimeError:
+            # Sidebar widget was destroyed while a restore was pending.
+            return 0
         for cb in callbacks:
             try:
                 cb()
             except Exception as e:
                 companion_logger.log(f"[Lifecycle Patch] Deferred send failed: {e}")
+        return len(callbacks)
 
-    def defer_send_until_restored(sidebar, original, args, kwargs):
+    def _schedule_deferred_send_check(sidebar, attempt=0):
+        def _check():
+            try:
+                callbacks = getattr(sidebar, "_deep_restore_callbacks", None)
+            except RuntimeError:
+                return
+            if not callbacks:
+                return
+            pending = bool(getattr(sidebar, "_deep_restore_pending", False))
+            page = _sidebar_page(sidebar)
+            url_ok = False
+            try:
+                if page is not None:
+                    current = page.url()
+                    url_ok = current.isValid() and current.toString() not in ("about:blank", "")
+            except Exception:
+                url_ok = False
+            # A restore of a real chat page routinely takes far longer than
+            # 1.5s. Flushing onto about:blank would silently lose the send,
+            # so keep waiting while the restore is still pending and only
+            # give up after roughly 13s.
+            if attempt < 8 and (pending or not url_ok):
+                _schedule_deferred_send_check(sidebar, attempt + 1)
+                return
+            if pending:
+                try:
+                    sidebar._deep_restore_pending = False
+                except Exception:
+                    pass
+                companion_logger.log("[Lifecycle Patch] Deferred send safety flush after restore timeout.")
+            flush_deferred_sends(sidebar)
+
+        QTimer.singleShot(1500, _check)
+
+    def defer_send_until_restored(sidebar, replay):
         """Hold a prompt send until after a pending deep-freeze restore.
 
         While deep-frozen the page is at about:blank. Running the target's
         send JS immediately after thaw means it executes on the page that is
         navigating away and is silently lost -- the text stays pasted and the
-        user has to click send by hand.
+        user has to click send by hand. `replay` is a zero-argument callable
+        that performs the whole send (thaw + monitor + original call); only
+        the latest queued send is kept, since a newer card supersedes it.
         """
-        if not getattr(sidebar, "_deep_frozen_url", None):
+        if not getattr(sidebar, "_deep_frozen_url", None) and not getattr(sidebar, "_deep_restore_pending", False):
             return False
         restore_deep_frozen_page(sidebar)
-        callbacks = getattr(sidebar, "_deep_restore_callbacks", None)
-        if callbacks is None:
-            callbacks = []
-            sidebar._deep_restore_callbacks = callbacks
-        callbacks.append(lambda: original(sidebar, *args, **kwargs))
-        # Safety net: if loadFinished never arrives, do not lose the send.
-        QTimer.singleShot(1500, lambda: flush_deferred_sends(sidebar))
+        try:
+            sidebar._deep_restore_callbacks = [replay]
+        except RuntimeError:
+            return False
+        _schedule_deferred_send_check(sidebar)
         companion_logger.log("[Lifecycle Patch] Deferred prompt send until page restore completes.")
         return True
 
@@ -1246,6 +1447,11 @@ def patch(dock_web_view_mod):
             # jumping to the top (which hid the latest response behind a
             # reloaded page).
             def do_unload(scroll_state):
+                # The user may have come back while the async scroll capture
+                # was in flight. Never unload a page they are looking at.
+                if getattr(sidebar, "is_hovered", False) or getattr(sidebar, "is_responding", False):
+                    companion_logger.log("[Lifecycle Patch] Deep idle aborted: sidebar became active during scroll capture.")
+                    return
                 try:
                     # Keep the full JSON scroll state (window + nested chat
                     # containers). An empty result means the capture failed, so
@@ -1307,10 +1513,11 @@ def patch(dock_web_view_mod):
         url = getattr(sidebar, "_deep_frozen_url", None)
         if url is None:
             return
-        sidebar._deep_frozen_url = None
         page = _sidebar_page(sidebar)
         if page is None:
+            # Keep _deep_frozen_url so a later thaw can still restore.
             return
+        sidebar._deep_frozen_url = None
         try:
             # Clear any stale suppression flag first: if the about:blank load never
             # reported loadFinished (page already blank, navigation cancelled, ...),
@@ -1351,7 +1558,11 @@ def patch(dock_web_view_mod):
                     pixmap = sidebar.webview.grab()
                     if pixmap.isNull():
                         return
-                        
+
+                    try:
+                        pixmap.setDevicePixelRatio(sidebar.webview.devicePixelRatioF())
+                    except Exception:
+                        pass
                     sidebar.snapshot_label.setPixmap(pixmap)
                     sidebar.snapshot_label.setGeometry(sidebar.webview.geometry())
                     sidebar.snapshot_label.show()
@@ -1369,12 +1580,12 @@ def patch(dock_web_view_mod):
                             pass
                     # Arm the deep-idle page clear for this freeze.
                     schedule_deep_freeze(sidebar)
-                except Exception:
-                    pass
+                except Exception as e:
+                    companion_logger.log(f"[Lifecycle Patch] freeze capture failed: {e}")
 
             QTimer.singleShot(100, capture_and_freeze)
-        except Exception:
-            pass
+        except Exception as e:
+            companion_logger.log(f"[Lifecycle Patch] freeze_sidebar failed: {e}")
 
     def thaw_sidebar(sidebar):
         try:
@@ -1396,13 +1607,19 @@ def patch(dock_web_view_mod):
                 try:
                     if not getattr(sidebar, "is_hovered", False) and not sidebar.is_responding:
                         return
+                    # During a deep-freeze restore the page is still loading;
+                    # keep the frozen snapshot up until loadFinished has had
+                    # a chance to restore scroll, otherwise the user sees the
+                    # reloaded page jump in at the top.
+                    if getattr(sidebar, "_deep_restore_pending", False) or getattr(sidebar, "_deep_frozen_url", None):
+                        return
                     sidebar.snapshot_label.hide()
-                except Exception:
-                    pass
+                except Exception as e:
+                    companion_logger.log(f"[Lifecycle Patch] thaw completion failed: {e}")
 
             QTimer.singleShot(80, complete_thaw)
-        except Exception:
-            pass
+        except Exception as e:
+            companion_logger.log(f"[Lifecycle Patch] thaw_sidebar failed: {e}")
 
     # Hook ResizableWebView hover events
     original_enterEvent = dock_web_view_mod.ResizableWebView.enterEvent
@@ -1440,10 +1657,54 @@ def patch(dock_web_view_mod):
         # response stayed unstable. One chain per sidebar is enough.
         if getattr(sidebar, "_companion_monitor_running", False):
             sidebar.stable_checks = 0
+            sidebar._companion_monitor_zero_checks = 0
+            sidebar._companion_monitor_started_at = time.monotonic()
+            sidebar._companion_last_scroll_ratio = None
             return
         sidebar._companion_monitor_running = True
+        sidebar._companion_monitor_started_at = time.monotonic()
+        sidebar._companion_monitor_zero_checks = 0
         sidebar.last_text_length = 0
         sidebar.stable_checks = 0
+        sidebar._companion_last_height = 0
+        sidebar._companion_last_scroll_ratio = None
+        sidebar._companion_last_scroll_ch = 0
+        sidebar._companion_last_scroll_range = 0
+
+        def finish_monitor(reason):
+            sidebar.is_responding = False
+            stop_response_monitoring(sidebar)
+            if reason == "stable":
+                # Respect where the user is reading. Only stay pinned to the
+                # bottom when they were already following the stream there
+                # (ratio ~1); otherwise restore their reading position
+                # (by ratio) after the streamed layout settles, then freeze.
+                ratio = getattr(sidebar, "_companion_last_scroll_ratio", None)
+                if ratio is not None and ratio < 0.98:
+                    payload = json.dumps({
+                        "win": 0,
+                        "els": [{
+                            "ratio": ratio,
+                            "range": getattr(sidebar, "_companion_last_scroll_range", 0),
+                            "ch": getattr(sidebar, "_companion_last_scroll_ch", 0),
+                            "top": 0,
+                            "i": 0,
+                        }],
+                    })
+                    restore_scroll(sidebar, payload, delay=300)
+                    restore_scroll(sidebar, payload, delay=1100)
+                    QTimer.singleShot(1700, lambda: freeze_sidebar(sidebar))
+                    companion_logger.log(f"[Lifecycle Patch] Preserved reading position after generation (ratio {ratio:.2f}); not forcing bottom.")
+                else:
+                    keep_at_bottom(sidebar)
+                    QTimer.singleShot(400, lambda: scroll_to_bottom(sidebar))
+                    QTimer.singleShot(1100, lambda: scroll_to_bottom(sidebar))
+                    QTimer.singleShot(1600, lambda: stop_keep_at_bottom(sidebar))
+                    QTimer.singleShot(1700, lambda: freeze_sidebar(sidebar))
+                    companion_logger.log("[Lifecycle Patch] Pinned scroll to bottom after generation (user was following stream).")
+            else:
+                companion_logger.log(f"[Lifecycle Patch] Response monitor ended ({reason}); unblocking freeze.")
+                freeze_sidebar(sidebar)
 
         def check_response_progress():
             if not sidebar.is_responding:
@@ -1455,24 +1716,54 @@ def patch(dock_web_view_mod):
                     if not sidebar.is_responding:
                         stop_response_monitoring(sidebar)
                         return
-                    val = int(length) if length is not None else 0
-                    if val > 0 and val == sidebar.last_text_length:
+                    # Poll returns "<innerText length>:<scrollHeight>:<clientHeight>:<ratio>".
+                    # Height stability matters: text can stop changing while
+                    # KaTeX/images are still reflowing the layout. The ratio
+                    # is where the user is actually reading (1.0 = bottom).
+                    val = 0
+                    height = 0
+                    client_h = 0
+                    ratio = None
+                    try:
+                        parts = str(length).split(":")
+                        val = int(parts[0])
+                        height = int(parts[1]) if len(parts) > 1 else 0
+                        client_h = int(parts[2]) if len(parts) > 2 else 0
+                        ratio = float(parts[3]) if len(parts) > 3 else None
+                    except Exception:
+                        try:
+                            val = int(length) if length is not None else 0
+                        except Exception:
+                            val = 0
+                    if ratio is not None and val > 0:
+                        sidebar._companion_last_scroll_ratio = ratio
+                        sidebar._companion_last_scroll_ch = client_h
+                        sidebar._companion_last_scroll_range = max(0, height - client_h)
+
+                    started = getattr(sidebar, "_companion_monitor_started_at", 0.0)
+                    if started and time.monotonic() - started > 600:
+                        finish_monitor("timeout")
+                        return
+
+                    if val == 0:
+                        # Blank/login/error page: never declare "stable", but
+                        # do not poll (and block freezing) forever either.
+                        sidebar._companion_monitor_zero_checks = getattr(sidebar, "_companion_monitor_zero_checks", 0) + 1
+                        if sidebar._companion_monitor_zero_checks >= 5:
+                            finish_monitor("blank page")
+                            return
+                        QTimer.singleShot(2000, check_response_progress)
+                        return
+                    sidebar._companion_monitor_zero_checks = 0
+
+                    if val == sidebar.last_text_length and height == getattr(sidebar, "_companion_last_height", 0):
                         sidebar.stable_checks += 1
                     else:
                         sidebar.stable_checks = 0
                         sidebar.last_text_length = val
+                        sidebar._companion_last_height = height
                     if sidebar.stable_checks >= 3:
-                        sidebar.is_responding = False
-                        stop_response_monitoring(sidebar)
-                        # A new answer is appended at the BOTTOM of the chat.
-                        # Keep pinning scroll there while the streamed content
-                        # settles, then freeze -- the snapshot therefore shows
-                        # the latest answer, not the top of the page.
-                        keep_at_bottom(sidebar)
-                        QTimer.singleShot(400, lambda: scroll_to_bottom(sidebar))
-                        QTimer.singleShot(1100, lambda: scroll_to_bottom(sidebar))
-                        QTimer.singleShot(1700, lambda: freeze_sidebar(sidebar))
-                        companion_logger.log("[Lifecycle Patch] Pinned scroll to bottom after generation; latest answer kept in view.")
+                        finish_monitor("stable")
                     else:
                         QTimer.singleShot(2000, check_response_progress)
                 except Exception:
@@ -1481,7 +1772,10 @@ def patch(dock_web_view_mod):
                     freeze_sidebar(sidebar)
 
             try:
-                sidebar.webview.page().runJavaScript("document.body ? document.body.innerText.length : 0;", on_length_retrieved)
+                sidebar.webview.page().runJavaScript(
+                    "(function(){var len=document.body?document.body.innerText.length:0;var best=null;var bh=-1;var els=document.querySelectorAll('*');for(var i=0;i<els.length;i++){var e=els[i];var r=e.scrollHeight-e.clientHeight;if(!(r>8))continue;var st=window.getComputedStyle(e);if(/(auto|scroll)/.test(st.overflowY)&&e.clientHeight>bh){bh=e.clientHeight;best=e;}}var h=best?best.scrollHeight:0;var br=best?(best.scrollHeight-best.clientHeight):0;var ratio=(best&&br>0)?best.scrollTop/br:0;return len+':'+h+':'+bh+':'+ratio;})();",
+                    on_length_retrieved,
+                )
             except Exception:
                 sidebar.is_responding = False
                 stop_response_monitoring(sidebar)
@@ -1540,22 +1834,25 @@ def patch(dock_web_view_mod):
         original_auto_click_v2 = dock_web_view_mod.ResizableWebView.auto_click_v2
         
         def new_auto_click_v2(self, *args, **kwargs):
-            self.is_responding = True
-            if defer_send_until_restored(self, original_auto_click_v2, args, kwargs):
+            def run_send():
+                self.is_responding = True
+                # Check if frozen BEFORE thawing
+                was_frozen = hasattr(self, "snapshot_label") and self.snapshot_label.isVisible()
+
+                thaw_sidebar(self)
+                start_response_monitoring(self)
+
+                if was_frozen:
+                    # If we were frozen, we must delay the JS execution to give Chromium
+                    # enough time to fully resume the lifecycle state from 'Frozen' to 'Active'.
+                    # Otherwise, the runJavaScript call might be silently ignored.
+                    QTimer.singleShot(200, lambda: original_auto_click_v2(self, *args, **kwargs))
+                else:
+                    return original_auto_click_v2(self, *args, **kwargs)
+
+            if defer_send_until_restored(self, run_send):
                 return
-            # Check if frozen BEFORE thawing
-            was_frozen = hasattr(self, "snapshot_label") and self.snapshot_label.isVisible()
-            
-            thaw_sidebar(self)
-            start_response_monitoring(self)
-            
-            if was_frozen:
-                # If we were frozen, we must delay the JS execution to give Chromium
-                # enough time to fully resume the lifecycle state from 'Frozen' to 'Active'.
-                # Otherwise, the runJavaScript call might be silently ignored.
-                QTimer.singleShot(200, lambda: original_auto_click_v2(self, *args, **kwargs))
-            else:
-                return original_auto_click_v2(self, *args, **kwargs)
+            return run_send()
             
         dock_web_view_mod.ResizableWebView.auto_click_v2 = new_auto_click_v2
 
@@ -1567,26 +1864,32 @@ def patch(dock_web_view_mod):
 
         def new_auto_click_v4(self, *args, **kwargs):
             selector = args[1] if len(args) > 1 else None
-            if defer_send_until_restored(self, original_auto_click_v4, args, kwargs):
-                QTimer.singleShot(500, lambda: attach_card_media(self, selector))
+
+            def run_send():
+                # v4 pastes via the clipboard and contains neither
+                # "replaceValue" nor "execCommand", so the runJavaScript hook
+                # never starts the response monitor for Gemini/Bing/etc.
+                # Without this, is_responding stays False: the snapshot is
+                # never hidden after a frozen auto-send, the page can be
+                # frozen mid-stream, and the generation-finish pin/freeze
+                # below never runs for the provider that needs it most.
+                self.is_responding = True
+                thaw_sidebar(self)
+                start_response_monitoring(self)
+                result = original_auto_click_v4(self, *args, **kwargs)
+                QTimer.singleShot(350, lambda: attach_card_media(self, selector))
+                return result
+
+            if defer_send_until_restored(self, run_send):
                 return
-            result = original_auto_click_v4(self, *args, **kwargs)
-            QTimer.singleShot(350, lambda: attach_card_media(self, selector))
-            return result
+            return run_send()
 
         dock_web_view_mod.ResizableWebView.auto_click_v4 = new_auto_click_v4
 
-    # Hook ResizableWebView handle_audio_state
-    if hasattr(dock_web_view_mod.ResizableWebView, "handle_audio_state"):
-        original_handle_audio_state = dock_web_view_mod.ResizableWebView.handle_audio_state
-        def patched_handle_audio_state(self, audible):
-            if not self.webview.isVisible() or (hasattr(self, "snapshot_label") and self.snapshot_label.isVisible()):
-                if self.stop_timer and self.stop_timer.isActive():
-                    try: self.stop_timer.stop()
-                    except: pass
-                return
-            return original_handle_audio_state(self, audible)
-        dock_web_view_mod.ResizableWebView.handle_audio_state = patched_handle_audio_state
+    # (Removed: a handle_audio_state patch that targeted ResizableWebView.
+    # The target defines that method on CustomWebEnginePage, so the patch
+    # never installed; its body also assumed sidebar attributes a page
+    # object does not have. Dead code with a latent trap -- deleted.)
 
     # Hook ResizableWebView.set_last_text
     if hasattr(dock_web_view_mod.ResizableWebView, "set_last_text"):
@@ -1611,11 +1914,18 @@ def patch(dock_web_view_mod):
         def patched_get_field_text(self, card=None):
             config = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
             original_config = mw.addonManager.getConfig(target_addon_id) or {}
+            requested_card = card
 
             if card is None and mw.state == "review":
                 card = mw.reviewer.card
 
-            if card and config.get("send_multiple_fields", False):
+            # "send_multiple_fields" is a target-behaviour key (its own config
+            # popup writes it there); fall back to the companion copy only when
+            # the target store has no value, so the two dialogs cannot desync.
+            multiple_fields = original_config.get(
+                "send_multiple_fields", config.get("send_multiple_fields", False)
+            )
+            if card and multiple_fields:
                 self.last_card = card
                 note = card.note()
                 self.last_card_note = note
@@ -1632,7 +1942,11 @@ def patch(dock_web_view_mod):
                 self.set_last_text(text)
                 return
 
-            return original_get_field_text(self, card)
+            # Preserve the target's "card=None means current review card"
+            # semantics. Passing the resolved card here hits the target's
+            # `else: return` and leaves the previous card's text as last_text,
+            # so prompt buttons would send stale card data.
+            return original_get_field_text(self, requested_card)
 
         dock_web_view_mod.ResizableWebView.get_field_text = patched_get_field_text
 

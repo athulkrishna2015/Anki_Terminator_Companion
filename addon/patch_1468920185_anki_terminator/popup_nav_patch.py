@@ -1,4 +1,3 @@
-import importlib
 import urllib.parse
 from aqt import mw
 from aqt.qt import *
@@ -25,6 +24,20 @@ def patch(dock_web_view_mod):
             layout = dialog.layout()
             if layout is None:
                 return new_page
+
+            # Find the popup's web view first; never insert a nav bar whose
+            # buttons would be dead.
+            web_view = None
+            for child in dialog.findChildren(dock_web_view_mod.CustomWebEngineView):
+                web_view = child
+                break
+            if web_view is None:
+                return new_page
+
+            try:
+                origin_url = self.url()
+            except Exception:
+                origin_url = QUrl()
 
             nav_widget = QWidget()
             nav_widget.setObjectName("companion_popup_nav")
@@ -73,16 +86,19 @@ def patch(dock_web_view_mod):
                     layout.removeWidget(existing)
                     existing.setParent(None)
                     existing.deleteLater()
+            conn_info = getattr(dialog, "_companion_popup_conn", None)
+            if conn_info is not None:
+                try:
+                    old_web_view, old_conn = conn_info
+                    old_web_view.urlChanged.disconnect(old_conn)
+                except Exception:
+                    pass
+                try:
+                    dialog._companion_popup_conn = None
+                except Exception:
+                    pass
 
             layout.insertWidget(0, nav_widget)
-
-            web_view = None
-            for child in dialog.findChildren(dock_web_view_mod.CustomWebEngineView):
-                web_view = child
-                break
-
-            if web_view is None:
-                return new_page
 
             def navigate_address(text):
                 if not text.strip():
@@ -91,14 +107,25 @@ def patch(dock_web_view_mod):
                     url_str = text if text.startswith(("http://", "https://")) else "https://" + text
                 else:
                     cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
-                    custom_url = cfg.get("custom_search_url", "https://www.google.com/search?q=")
+                    presets = {
+                        "Google": "https://www.google.com/search?q=",
+                        "DuckDuckGo": "https://duckduckgo.com/?q=",
+                        "Bing": "https://www.bing.com/search?q=",
+                    }
+                    custom_url = presets.get(cfg.get("search_engine"), cfg.get("custom_search_url", "https://www.google.com/search?q="))
                     url_str = custom_url + urllib.parse.quote(text)
                 web_view.load(QUrl(url_str))
 
             btn_back.clicked.connect(web_view.back)
             btn_forward.clicked.connect(web_view.forward)
             btn_reload.clicked.connect(web_view.reload)
-            btn_home.clicked.connect(lambda: web_view.reload())
+            # Home returns to the page that opened this popup (not a second
+            # reload button). Disabled when there is no originating URL.
+            if origin_url is not None and origin_url.isValid() and origin_url.toString() not in ("", "about:blank"):
+                btn_home.clicked.connect(lambda: web_view.load(origin_url))
+            else:
+                btn_home.setEnabled(False)
+                btn_home.setToolTip("No originating page")
 
             def on_return_pressed():
                 if address_bar.hasFocus():
@@ -106,7 +133,11 @@ def patch(dock_web_view_mod):
 
             address_bar.returnPressed.connect(on_return_pressed)
 
-            web_view.urlChanged.connect(lambda u: address_bar.setText(u.toString()))
+            conn = web_view.urlChanged.connect(lambda u: address_bar.setText(u.toString()))
+            try:
+                dialog._companion_popup_conn = (web_view, conn)
+            except Exception:
+                pass
 
             companion_logger.log("[Popup Nav Patch] Injected navigation controls into popup window.")
         except Exception as e:
