@@ -1,6 +1,181 @@
 # addon/patch_1468920185_anki_terminator/context_menu_patch.py
-import importlib
+import html as _html
+import re as _re
+import unicodedata as _unicodedata
 from ..logger import companion_logger
+
+# Set on the main thread when a field-paste is launched; read by the
+# background-thread writer instead of touching mw.addonManager off-thread.
+_HINTS_PRESERVATION_ENABLED = True
+
+
+def _fallback_plain_to_html(text):
+    """Escape plain selected text for insertion as field HTML."""
+    if not isinstance(text, str):
+        return ""
+    return _html.escape(text).replace("\r\n", "\n").replace("\n", "<br>")
+
+
+def _format_selected_for_field(selected):
+    """Turn newlines into <br> outside <pre> blocks only."""
+    if not isinstance(selected, str):
+        return ""
+    parts = _re.split(r'(<pre\b[^>]*>.*?</pre>)', selected, flags=_re.IGNORECASE | _re.DOTALL)
+    out = []
+    for part in parts:
+        if part.lower().startswith("<pre"):
+            out.append(part)
+        else:
+            out.append(part.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>"))
+    return "".join(out)
+
+
+def _is_ascii_word_char(ch):
+    return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _replace_standalone_text(text, ans, replacement):
+    """Replace ans in text only where it stands alone.
+
+    The ASCII word-boundary test only applies when the neighbouring
+    characters are ASCII word characters; for CJK/other spaceless scripts
+    (Unicode category Lo) a substring match is treated as standalone,
+    otherwise answers in such text would never be censored. All-caps
+    answers are matched case-sensitively so e.g. "US" cannot censor "us".
+    Internal whitespace in the answer matches any whitespace run.
+    """
+    if not ans:
+        return text
+    tokens = [tok for tok in _re.split(r"\s+", ans.strip()) if tok]
+    if not tokens:
+        return text
+    pattern_src = r"\s+".join(_re.escape(tok) for tok in tokens)
+    flags = 0 if (len(ans) > 1 and ans.isupper()) else _re.IGNORECASE
+    pattern = _re.compile(pattern_src, flags)
+    result = []
+    last_idx = 0
+    for match in pattern.finditer(text):
+        start, end = match.span()
+        if start > 0 and _is_ascii_word_char(text[start - 1]) and _is_ascii_word_char(text[start]):
+            result.append(text[last_idx:end])
+        elif end < len(text) and _is_ascii_word_char(text[end]) and _is_ascii_word_char(text[end - 1]):
+            result.append(text[last_idx:end])
+        else:
+            result.append(text[last_idx:start])
+            result.append(replacement)
+        last_idx = end
+    result.append(text[last_idx:])
+    return "".join(result)
+
+
+def _normalize_cloze_answer(raw):
+    if not isinstance(raw, str):
+        return ""
+    text = _re.sub(r"<br\s*/?>", " ", raw, flags=_re.IGNORECASE)
+    text = _re.sub(r"<[^>]+>", "", text)
+    text = _html.unescape(text)
+    return _re.sub(r"\s+", " ", text).strip()
+
+
+_AI_HINTS_OPEN_RE = _re.compile(
+    r'<div\b[^>]*class=["\'][^"\']*(?:ai-hints-json|ai-hints-container)["\'][^>]*>',
+    flags=_re.IGNORECASE,
+)
+_AI_HINTS_TOKEN_RE = _re.compile(r"<div\b[^>]*(?<!/)>|</div\s*>", flags=_re.IGNORECASE)
+_AI_HINTS_SEP_TAIL_RE = _re.compile(r'(?:[\s\r\n]|<div>\s*</div>|<br\s*/?>|&nbsp;)*\Z', flags=_re.IGNORECASE)
+_AI_HINTS_SEP_HEAD_RE = _re.compile(r'(?:[\s\r\n]|<div>\s*</div>|<br\s*/?>|&nbsp;)*', flags=_re.IGNORECASE)
+
+
+def _extract_ai_hints_blocks(value):
+    """Return (base_text, [block_html]) with div-nesting-aware block spans."""
+    if not isinstance(value, str) or "ai-hints" not in value.lower():
+        return value, []
+    blocks = []
+    result = ""
+    pos = 0
+    while True:
+        m = _AI_HINTS_OPEN_RE.search(value, pos)
+        if m is None:
+            result += value[pos:]
+            break
+        depth = 1
+        end = None
+        for tm in _AI_HINTS_TOKEN_RE.finditer(value, m.end()):
+            if tm.group(0)[1] == "/":
+                depth -= 1
+                if depth == 0:
+                    end = tm.end()
+                    break
+            else:
+                depth += 1
+        if end is None:
+            result += value[pos:]
+            break
+        blocks.append(value[m.start():end])
+        result = _AI_HINTS_SEP_TAIL_RE.sub("", result + value[pos:m.start()])
+        pos = _AI_HINTS_SEP_HEAD_RE.match(value, end).end()
+    return result, blocks
+
+
+def _localize_selected_images(selected_html):
+    """Import data:/http(s) images into Anki media (best-effort, capped).
+
+    blob: URLs cannot be fetched from Python; they are dropped with a log
+    line rather than stored as dead references in the note. Failures leave
+    the original src untouched.
+    """
+    if not isinstance(selected_html, str) or "<img" not in selected_html.lower():
+        return selected_html
+    try:
+        from aqt import mw
+        import base64 as _b64
+        import hashlib as _hashlib
+        import mimetypes as _mimetypes
+        import urllib.request as _urlrequest
+    except Exception:
+        return selected_html
+
+    pattern = _re.compile(r"(<img\b[^>]*\bsrc\s*=\s*)([\"'])(.*?)\2", _re.IGNORECASE)
+    out = []
+    last = 0
+    count = 0
+    for match in pattern.finditer(selected_html):
+        if count >= 10:
+            break
+        src = match.group(3)
+        new_src = None
+        try:
+            if src.startswith("data:"):
+                header, _, payload = src.partition(",")
+                mime = header[5:].split(";")[0] or "image/png"
+                data = _b64.b64decode(payload, validate=False)
+                ext = _mimetypes.guess_extension(mime) or ".png"
+                fname = "pasted-" + _hashlib.sha256(data).hexdigest()[:12] + ext
+                new_src = mw.col.media.write_data(fname, data)
+            elif src.startswith("blob:"):
+                companion_logger.log("[Context Menu] Dropping blob: image (cannot be imported from Python).")
+                new_src = ""
+            elif src.startswith(("http://", "https://")):
+                req = _urlrequest.Request(src, headers={"User-Agent": "Mozilla/5.0"})
+                with _urlrequest.urlopen(req, timeout=4) as resp:
+                    mime = resp.headers.get_content_type() or "image/png"
+                    data = resp.read(25 * 1024 * 1024)
+                if data:
+                    ext = _mimetypes.guess_extension(mime) or ".png"
+                    fname = "pasted-" + _hashlib.sha256(data).hexdigest()[:12] + ext
+                    new_src = mw.col.media.write_data(fname, data)
+        except Exception as e:
+            companion_logger.log(f"[Context Menu] Image localization failed ({src[:60]}...): {e}")
+            new_src = None
+        if new_src is None:
+            continue
+        out.append(selected_html[last:match.start(3)])
+        out.append(new_src)
+        last = match.end(3)
+        count += 1
+    out.append(selected_html[last:])
+    return "".join(out)
+
 
 # JavaScript snippet to extract the selected HTML content preserving styling/formatting
 # and converting MathJax/LaTeX to Anki-style \(...\) and \[...\] delimiters.
@@ -9,6 +184,7 @@ JS_HTML_EXTRACTOR = r"""
     var sel = window.getSelection();
     if (sel.rangeCount > 0) {
         var range = sel.getRangeAt(0).cloneRange();
+        try {
         
         // Dedicated helper for Google search comments with double-escaping/unicode logic
         function decodeGoogleComment(s) {
@@ -19,29 +195,23 @@ JS_HTML_EXTRACTOR = r"""
                 return String.fromCharCode(parseInt(grp, 16));
             });
             
-            // 1. Decode double escapes (halve backslashes up to twice if needed)
-            var tempStr = s.replace(/\\\\/g, '@');
-            var hasSingleEscaped = /\\[a-zA-Z]/.test(tempStr);
-            var hasDoubleEscaped = /\\\\[a-zA-Z]/.test(s);
-            var isDoubleEscaped = hasDoubleEscaped && !hasSingleEscaped;
-            
-            if (isDoubleEscaped) {
-                s = s.replace(/\\\\/g, '\\');
-                // Check if it was 4-backslash escaped and needs a second halving
-                var tempStr2 = s.replace(/\\\\/g, '@');
-                var hasSingleEscaped2 = /\\[a-zA-Z]/.test(tempStr2);
-                var hasDoubleEscaped2 = /\\\\[a-zA-Z]/.test(s);
-                if (hasDoubleEscaped2 && !hasSingleEscaped2) {
-                    s = s.replace(/\\\\/g, '\\');
-                }
+            // 1. Halve doubled backslashes token-by-token (up to twice).
+            // The previous whole-string heuristic kept mixed strings (some
+            // commands single-, some double-escaped) doubled, and ignored
+            // symbol commands (\\, \\%, \\{).
+            for (var round = 0; round < 2; round++) {
+                if (!/\\\\[a-zA-Z{}$%!,]/.test(s)) break;
+                s = s.replace(/\\\\(?=[a-zA-Z{}$%!,])/g, '\\');
             }
-            
-            // 2. Decode HTML entities (twice)
-            var temp = document.createElement("div");
+
+            // 2. Decode HTML entities without parsing the result as markup.
+            // (innerHTML on a div would turn a decoded &lt;b&gt; into a real
+            // <b> element on the second pass and swallow it.)
+            var temp = document.createElement("textarea");
             temp.innerHTML = s;
-            s = temp.textContent || temp.innerText || s;
+            s = temp.value;
             temp.innerHTML = s;
-            s = temp.textContent || temp.innerText || s;
+            s = temp.value;
             
             return s;
         }
@@ -145,7 +315,20 @@ JS_HTML_EXTRACTOR = r"""
         }
 
         var mathSelectors = "anki-mathjax, mjx-container, .katex, .MathJax, .MathJax_Display, .mjx-chtml, img, .math-block, .math-inline";
-        var allMathElements = Array.from(document.querySelectorAll(mathSelectors));
+        // Scope candidates to the selection's subtree plus its ancestors;
+        // scanning the whole (potentially huge) chat document is wasteful.
+        var allMathElements = [];
+        var rootEl = range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+            ? range.commonAncestorContainer
+            : range.commonAncestorContainer.parentElement;
+        if (rootEl) {
+            var anc = rootEl;
+            while (anc && anc !== document.body) {
+                if (anc.matches && anc.matches(mathSelectors)) allMathElements.push(anc);
+                anc = anc.parentElement;
+            }
+            allMathElements = allMathElements.concat(Array.from(rootEl.querySelectorAll(mathSelectors)));
+        }
 
         // 1. Expand the range to fully enclose any partially selected math elements
         allMathElements.forEach(function(el) {
@@ -188,7 +371,7 @@ JS_HTML_EXTRACTOR = r"""
                 var latex = sanitizeLatex(decodeGoogleComment(match[1]));
                 
                 var parent = node.parentNode;
-                if (parent && parent !== container) {
+                if (latex && latex.trim() && parent) {
                     var isMathParent = false;
                     var tagName = parent.tagName.toUpperCase();
                     if (tagName === "SPAN" || tagName === "DIV") {
@@ -200,27 +383,24 @@ JS_HTML_EXTRACTOR = r"""
                                 break;
                             }
                         }
-                        if (!hasText) {
+                        if (!hasText && parent !== container) {
                             isMathParent = true;
                         }
                     }
                     
-                    var isBlock = false;
-                    if (parent.getAttribute && parent.getAttribute('display') === 'block') {
-                        isBlock = true;
-                    } else if (parent.classList && parent.classList.contains('math-block')) {
-                        isBlock = true;
-                    }
+                    var isBlock = isDisplayMode(parent);
                     var replacement = isBlock ? ("\\[" + latex + "\\]") : ("\\(" + latex + "\\)");
                     
+                    var replacementNode = document.createTextNode(replacement);
+                    replacementNode.__ankiCompanionMath = true;
                     if (isMathParent) {
-                        parent.replaceWith(document.createTextNode(replacement));
+                        parent.replaceWith(replacementNode);
                     } else {
                         var prev = node.previousElementSibling;
-                        if (prev) {
+                        if (prev && prev.matches && prev.matches(mathSelectors)) {
                             prev.parentNode.removeChild(prev);
                         }
-                        node.replaceWith(document.createTextNode(replacement));
+                        node.replaceWith(replacementNode);
                     }
                 }
             }
@@ -230,11 +410,21 @@ JS_HTML_EXTRACTOR = r"""
         var mathElements = Array.from(container.querySelectorAll(mathSelectors));
         mathElements.forEach(function(el) {
             if (container.contains(el)) {
-                var latex = sanitizeLatex(extractLatex(el));
-                if (latex) {
+                var latex = sanitizeLatex(decodeGoogleComment(extractLatex(el) || ""));
+                if ((!latex || !latex.trim()) && el.classList && (el.classList.contains('katex') || el.classList.contains('MathJax') || el.classList.contains('MathJax_Display') || el.classList.contains('mjx-chtml'))) {
+                    // HTML-only rendered math with no recoverable source:
+                    // keep its visible text instead of deleting the formula
+                    // when the artifact-stripping step runs below.
+                    var fb = el.querySelector('.katex-html');
+                    var fbText = ((fb ? fb.textContent : el.textContent) || "").replace(/\s+/g, " ").trim();
+                    if (fbText) latex = sanitizeLatex(fbText);
+                }
+                if (latex && latex.trim()) {
                     var isBlock = isDisplayMode(el);
                     var replacement = isBlock ? ("\\[" + latex + "\\]") : ("\\(" + latex + "\\)");
-                    el.replaceWith(document.createTextNode(replacement));
+                    var mathNode = document.createTextNode(replacement);
+                    mathNode.__ankiCompanionMath = true;
+                    el.replaceWith(mathNode);
                 }
             }
         });
@@ -266,14 +456,17 @@ JS_HTML_EXTRACTOR = r"""
             textNodes.push(node);
         }
         textNodes.forEach(function(n) {
+            // Never rescan text we generated for math, code, or script/style.
+            if (n.__ankiCompanionMath) return;
             var parent = n.parentElement;
             if (parent) {
+                if (parent.closest && parent.closest('code, pre, script, style')) return;
                 var tagName = parent.tagName.toUpperCase();
-                if (tagName === "SCRIPT" || tagName === "STYLE") return;
+                if (tagName === "SCRIPT" || tagName === "STYLE" || tagName === "CODE" || tagName === "PRE") return;
             }
             var text = n.nodeValue || "";
-            var updated = text.replace(/\$\$([\s\S]*?)\$\$/g, "\\[$1\\]");
-            updated = updated.replace(/\$([\s\S]*?)\$/g, "\\($1\\)");
+            var updated = text.replace(/\$\$(?=\S)([\s\S]*?\S)\$\$(?!\d)/g, "\\[$1\\]");
+            updated = updated.replace(/\$(?![0-9])(?=\S)([\s\S]*?\S)\$(?![0-9])/g, "\\($1\\)");
             if (updated !== text) {
                 n.nodeValue = updated;
             }
@@ -282,34 +475,75 @@ JS_HTML_EXTRACTOR = r"""
         // 7. Sanitize HTML tags and strip all non-whitelisted attributes
         var allowedTags = ["P", "SPAN", "BR", "B", "STRONG", "I", "EM", "U", "CODE", "PRE", "UL", "OL", "LI", "SUB", "SUP", "A", "DIV", "H1", "H2", "H3", "H4", "H5", "H6", "IMG", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "TD", "TH", "CAPTION", "COL", "COLGROUP", "BLOCKQUOTE", "HR", "S", "DEL", "STRIKE", "ANKI-MATHJAX"];
         
-        function sanitizeNode(node) {
-            if (node.nodeType === Node.ELEMENT_NODE) {
-                var children = Array.from(node.childNodes);
-                children.forEach(sanitizeNode);
-                
+        var ALLOWED_STYLE_PROPS = ["color", "background-color", "font-weight", "font-style", "text-decoration", "text-align", "font-size"];
+        function sanitizeStyleValue(value) {
+            var kept = [];
+            (value || "").split(";").forEach(function(decl) {
+                var idx = decl.indexOf(":");
+                if (idx === -1) return;
+                var prop = decl.slice(0, idx).trim().toLowerCase();
+                var val = decl.slice(idx + 1).trim();
+                if (ALLOWED_STYLE_PROPS.indexOf(prop) === -1) return;
+                if (!val || val.length > 80) return;
+                if (/url\(|expression|javascript:|vbscript:|[<>]/i.test(val)) return;
+                kept.push(prop + ": " + val);
+            });
+            return kept.join("; ");
+        }
+
+        function sanitizeNode(root) {
+            // Iterative post-order walk: deep AI-page DOMs can exhaust the
+            // call stack with the previous recursive version.
+            var stack = [{node: root, visited: false}];
+            while (stack.length) {
+                var frame = stack.pop();
+                var node = frame.node;
+                if (!frame.visited) {
+                    stack.push({node: node, visited: true});
+                    var children = Array.from(node.childNodes || []);
+                    for (var i = children.length - 1; i >= 0; i--) {
+                        if (children[i].nodeType === Node.ELEMENT_NODE) {
+                            stack.push({node: children[i], visited: false});
+                        }
+                    }
+                    continue;
+                }
+                if (node.nodeType !== Node.ELEMENT_NODE) continue;
                 var tagName = node.tagName.toUpperCase();
                 if (allowedTags.indexOf(tagName) === -1) {
-                    // Unwrap disallowed tag: replace node with its children
                     var frag = document.createDocumentFragment();
                     while (node.firstChild) {
                         frag.appendChild(node.firstChild);
                     }
                     node.replaceWith(frag);
                 } else {
-                    // Allowed tag: strip all attributes except href on A, src on IMG, border on TABLE, colspan/rowspan on TD/TH, and block/data-formula on ANKI-MATHJAX
-                    var attrs = Array.from(node.attributes);
+                    var attrs = Array.from(node.attributes || []);
                     attrs.forEach(function(attr) {
                         var attrName = attr.name.toLowerCase();
                         if (tagName === "A" && attrName === "href") {
-                            // keep href
+                            var href = (attr.value || "").trim();
+                            var scheme = href.match(/^([a-z][a-z0-9+.-]*):/i);
+                            if (scheme && !/^(https?|mailto)$/i.test(scheme[1])) {
+                                node.removeAttribute(attr.name);
+                            }
                         } else if (tagName === "IMG" && attrName === "src") {
-                            // keep src
+                            if (/^\s*blob:/i.test(attr.value || "")) {
+                                node.removeAttribute(attr.name);
+                            }
+                        } else if (tagName === "IMG" && (attrName === "alt" || attrName === "width" || attrName === "height")) {
+                            // keep
                         } else if (tagName === "TABLE" && attrName === "border") {
                             // keep border
                         } else if ((tagName === "TD" || tagName === "TH") && (attrName === "colspan" || attrName === "rowspan")) {
                             // keep colspan and rowspan
+                        } else if ((tagName === "COL" || tagName === "COLGROUP") && attrName === "span") {
+                            // keep span
                         } else if (tagName === "ANKI-MATHJAX" && (attrName === "block" || attrName === "data-formula")) {
                             // keep block and data-formula
+                        } else if (attrName === "style") {
+                            var cleaned = sanitizeStyleValue(attr.value);
+                            if (cleaned) node.setAttribute("style", cleaned);
+                            else node.removeAttribute(attr.name);
                         } else {
                             node.removeAttribute(attr.name);
                         }
@@ -317,73 +551,169 @@ JS_HTML_EXTRACTOR = r"""
                 }
             }
         }
-        
+
         Array.from(container.childNodes).forEach(sanitizeNode);
         
         return container.innerHTML;
+        } catch (e) {
+            return "";
+        }
     }
     return "";
 })();
 """
 
 def sanitize_latex_in_text(text: str) -> str:
+    """Convert text-mode \\^ to \\hat only inside math spans.
+
+    Applying this to the whole HTML string would corrupt prose/code/URLs
+    that legitimately contain a backslash-circumflex.
+    """
     if not isinstance(text, str):
         return text
-    import re
-    # Convert text-mode circumflex accent \^ to math-mode \hat
-    text = re.sub(r'\\\^\{', r'\\hat{', text)
-    text = re.sub(r'\\\^([a-zA-Z0-9])', r'\\hat{\1}', text)
-    return text
+
+    def _fix(inner):
+        inner = _re.sub(r'\\\^\{', r'\\hat{', inner)
+        return _re.sub(r'\\\^([a-zA-Z0-9])', r'\\hat{\1}', inner)
+
+    def _repl(match):
+        whole = match.group(0)
+        inner = match.group(1) if match.group(1) is not None else match.group(2)
+        opener = r"\(" if whole.startswith(r"\(") else r"\["
+        closer = r"\)" if opener == r"\(" else r"\]"
+        return opener + _fix(inner) + closer
+
+    return _re.sub(r'\\\((.*?)\\\)|\\\[(.*?)\\\]', _repl, text, flags=_re.DOTALL)
+
+def _snapshot_selected_text(webview):
+    try:
+        page = webview.page()
+        return page.selectedText() or "" if page is not None else ""
+    except Exception:
+        return ""
+
+
+def _run_extraction(webview, callback, label):
+    """Run the HTML extractor with a deadline and exception logging."""
+    from aqt.qt import QTimer
+    state = {"done": False}
+
+    def _done(result):
+        if state["done"]:
+            return
+        state["done"] = True
+        try:
+            callback(result)
+        except Exception as e:
+            companion_logger.log(f"[Context Menu] {label} failed: {e}")
+
+    try:
+        page = webview.page()
+    except Exception as e:
+        companion_logger.log(f"[Context Menu] {label}: page unavailable ({e})")
+        return
+    if page is None:
+        companion_logger.log(f"[Context Menu] {label}: page unavailable")
+        return
+    try:
+        page.runJavaScript(JS_HTML_EXTRACTOR, _done)
+    except Exception as e:
+        companion_logger.log(f"[Context Menu] {label}: JS dispatch failed ({e})")
+        return
+
+    def _timeout():
+        if not state["done"]:
+            companion_logger.log(f"[Context Menu] {label}: extraction timed out after 8s")
+
+    QTimer.singleShot(8000, _timeout)
+
 
 def on_add_to_new_card(webview):
+    snapshot_text = _snapshot_selected_text(webview)
+
     def callback(selected_html):
         if not selected_html:
-            selected_html = webview.page().selectedText()
-        
-        if not selected_html or selected_html.strip() == "":
+            if not snapshot_text or not snapshot_text.strip():
+                companion_logger.log("[Context Menu] Add to new card: selection is empty.")
+                return
+            selected_html = _fallback_plain_to_html(snapshot_text)
+        elif not selected_html.strip():
             return
 
         selected_html = sanitize_latex_in_text(selected_html)
+        selected_html = _localize_selected_images(selected_html)
 
         from aqt import mw, dialogs
-        
-        # 1. Determine current deck from reviewer card
+
         current_deck_id = None
-        if hasattr(mw, 'reviewer') and mw.reviewer.card:
+        if getattr(mw, "state", None) == "review" and hasattr(mw, 'reviewer') and mw.reviewer.card:
             card = mw.reviewer.card
             current_deck_id = card.odid if (hasattr(card, 'odid') and card.odid) else card.did
-            
+
         add_cards = dialogs.open("AddCards", mw)
-        
-        # 2. Set the deck in AddCards to the current reviewing card's deck
+        editor = getattr(add_cards, "editor", None)
+        note = getattr(editor, "note", None) if editor is not None else None
+        if not note:
+            companion_logger.log("[Context Menu] Add to new card: no note available in AddCards.")
+            return
+
+        # Never append to (or overwrite) a draft the user already typed.
+        def _has_content(value):
+            return bool(_re.sub(r"<[^>]+>", "", value or "").strip())
+
+        if any(_has_content(note[field_name]) for field_name in note.keys()):
+            companion_logger.log("[Context Menu] Add to new card: AddCards already has unsaved content; leaving it untouched.")
+            try:
+                from aqt.utils import tooltip
+                tooltip("AddCards already has unsaved text — clear it first, or paste manually.")
+            except Exception:
+                pass
+            return
+
         if current_deck_id:
             if hasattr(add_cards, 'set_deck'):
-                add_cards.set_deck(current_deck_id)
+                try:
+                    add_cards.set_deck(current_deck_id)
+                except Exception as e:
+                    companion_logger.log(f"[Context Menu] set_deck failed: {e}")
             else:
                 chooser = getattr(add_cards, 'deck_chooser', getattr(add_cards, 'deckChooser', None))
-                if chooser:
-                    if hasattr(chooser, 'selected_deck_id'):
+                if chooser and hasattr(chooser, 'selected_deck_id'):
+                    try:
                         chooser.selected_deck_id = current_deck_id
-                        
-        note = add_cards.editor.note
-        if note and note.keys():
-            first_field = note.keys()[0]
-            current_content = note[first_field]
-            if current_content and current_content.strip():
-                note[first_field] = current_content + "<br><br>" + selected_html
-            else:
-                note[first_field] = selected_html
-            add_cards.editor.loadNoteKeepingFocus()
-            companion_logger.log(f"[Context Menu] Added/Appended selection to new card window (field: {first_field})")
+                    except Exception:
+                        pass
 
-    webview.page().runJavaScript(JS_HTML_EXTRACTOR, callback)
+        first_field = note.keys()[0]
+        note[first_field] = selected_html
+        try:
+            if hasattr(editor, "loadNoteKeepingFocus"):
+                editor.loadNoteKeepingFocus()
+            elif hasattr(editor, "load_note"):
+                editor.load_note(note)
+        except Exception as e:
+            companion_logger.log(f"[Context Menu] Add to new card reload failed: {e}")
+        companion_logger.log(f"[Context Menu] Added selection to new card window (field: {first_field})")
+
+    _run_extraction(webview, callback, "Add to new card")
+
 
 def patch(add_fields_mod, dock_web_view_mod=None):
+    if getattr(add_fields_mod, "_companion_context_patched", False):
+        companion_logger.log("[Context Menu Patch] Already applied; skipping.")
+        return
     companion_logger.log("[Context Menu Patch] Patching context_menu for rich/HTML paste support...")
 
+    # Resolve every original before assigning anything, so a missing target
+    # attribute cannot leave the module half-patched.
     original_context_menu = add_fields_mod.context_menu
     original_add_text_to_card = add_fields_mod._add_text_to_card
     original_add_context_menu = getattr(add_fields_mod, "add_context_menu", None)
+    original_dock_context_menu = None
+    original_restore_clipboard = None
+    if dock_web_view_mod is not None:
+        original_dock_context_menu = getattr(dock_web_view_mod.ResizableWebView, "contextMenu", None)
+        original_restore_clipboard = getattr(dock_web_view_mod.ResizableWebView, "restore_clipboard", None)
 
     def patched_add_context_menu(webview, menu, *args, **kwargs):
         # Call original first to add field actions
@@ -397,194 +727,229 @@ def patch(add_fields_mod, dock_web_view_mod=None):
         if not cfg.get("enable_add_to_new_card", True):
             return
 
-        # Try to find and replace the existing "Add text to card" (wiki) action
+        # The target's "Add text to card" entry is a SUBMENU (paste-mode
+        # toggles). Renaming it and reconnecting `triggered` does nothing:
+        # Qt never emits triggered for an action that has a submenu, so the
+        # feature was dead. Insert a real action before it and keep the
+        # submenu (with its correct label) below.
         replaced = False
         for action in menu.actions():
             text = action.text().lower()
-            if "add text to card" in text or "wiki" in text:
-                action.setText("Add to new card")
+            if text.strip().endswith("add text to card"):
+                new_card_action = QAction("Add to new card", menu)
+                new_card_action.triggered.connect(lambda: on_add_to_new_card(webview))
                 try:
-                    action.triggered.disconnect()
-                except:
-                    pass
-                action.triggered.connect(lambda: on_add_to_new_card(webview))
+                    menu.insertAction(action, new_card_action)
+                except Exception:
+                    menu.addAction(new_card_action)
                 replaced = True
-                companion_logger.log(f"[Context Menu] Replaced original wiki action '{text}' with Add to New Card")
+                companion_logger.log("[Context Menu] Inserted 'Add to new card' action above paste-mode submenu")
                 break
-        
+
         # Fallback: if not found but selection exists, add it as a new item
-        if not replaced and webview.pageAction(QWebEnginePage.WebAction.Copy).isEnabled():
-            menu.addSeparator()
-            new_card_action = QAction("Add to new card", webview)
-            new_card_action.triggered.connect(lambda: on_add_to_new_card(webview))
-            menu.addAction(new_card_action)
+        if not replaced:
+            try:
+                copy_enabled = webview.pageAction(QWebEnginePage.WebAction.Copy).isEnabled()
+            except Exception:
+                copy_enabled = False
+            if copy_enabled:
+                menu.addSeparator()
+                new_card_action = QAction("Add to new card", menu)
+                new_card_action.triggered.connect(lambda: on_add_to_new_card(webview))
+                menu.addAction(new_card_action)
 
     def patched_context_menu(note, webview, field, *args, **kwargs):
+        global _HINTS_PRESERVATION_ENABLED
         from aqt import mw
         cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
-        if not cfg.get("enable_right_click_hints_preservation", True):
+        hints_enabled = bool(cfg.get("enable_right_click_hints_preservation", True))
+        # Publish the decision on the main thread; the background writer
+        # reads this instead of touching addonManager off-thread.
+        _HINTS_PRESERVATION_ENABLED = hints_enabled
+        if not hints_enabled:
             return original_context_menu(note, webview, field, *args, **kwargs)
 
-        companion_logger.log(f"[Context Menu] Action triggered: send selection to field '{field}'")
-        
+        # Snapshot now: by callback time the selection/card may have changed.
+        snapshot_text = _snapshot_selected_text(webview)
+        if not snapshot_text or not snapshot_text.strip():
+            return
+
+        # Honour the target's own simple/rich paste-mode choice instead of
+        # always forcing rich extraction when hints preservation is on.
+        try:
+            target_cfg = mw.addonManager.getConfig(add_fields_mod.__name__) or {}
+        except Exception:
+            target_cfg = {}
+        if target_cfg.get("is_simple_paste_mode", True):
+            selected_html = _fallback_plain_to_html(snapshot_text)
+            companion_logger.log(f"[Context Menu] Sending plain text to field '{field}' ({len(selected_html)} chars)")
+            add_fields_mod.launch_bg_note_processing(note, field, selected_html)
+            return
+
         def callback(selected_html):
-            # Fallback to plain selectedText if JS returned nothing
             if not selected_html:
-                companion_logger.log("[Context Menu] JS returned empty selection; falling back to selectedText()")
-                selected_html = webview.page().selectedText()
-                
-            if not selected_html or selected_html.strip() == "":
+                companion_logger.log("[Context Menu] JS returned empty selection; falling back to snapshot text")
+                selected_html = _fallback_plain_to_html(snapshot_text)
+
+            if not selected_html or not selected_html.strip():
                 companion_logger.log(f"[Context Menu] Selection is empty. No text sent to field '{field}'.")
                 return
-                
+
             selected_html = sanitize_latex_in_text(selected_html)
-            companion_logger.log(f"[Context Menu] Sending processed text to field '{field}': {repr(selected_html)}")
-            # Call original note processing helper
+            selected_html = _localize_selected_images(selected_html)
+            companion_logger.log(f"[Context Menu] Sending processed text to field '{field}' ({len(selected_html)} chars)")
             add_fields_mod.launch_bg_note_processing(note, field, selected_html)
 
-        webview.page().runJavaScript(JS_HTML_EXTRACTOR, callback)
+        _run_extraction(webview, callback, "Paste to field")
 
     def patched_add_text_to_card(note, field, selected, col):
-        from aqt import mw
-        cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
-        if not cfg.get("enable_right_click_hints_preservation", True):
+        # Runs on a CollectionOp background thread: use the decision captured
+        # on the main thread, never mw.addonManager here.
+        if not _HINTS_PRESERVATION_ENABLED:
             return original_add_text_to_card(note, field, selected, col)
 
-        import re
-        pattern = re.compile(
-            r'(?:[\s\n\r]|<br\s*/?>|&nbsp;|<div>\s*</div>)*<div\b[^>]*class=["\'][^"\']*(?:ai-hints-json|ai-hints-container)[^"\']*["\'][^>]*>.*?</div>(?:[\s\n\r]|<br\s*/?>|&nbsp;|<div>\s*</div>)*',
-            flags=re.DOTALL | re.IGNORECASE,
-        )
         original_field_val = note[field]
-        
-        # Extract all AI hints blocks
-        hints_blocks = [m.group(0) for m in re.finditer(pattern, original_field_val)]
+        base_text, hints_blocks = _extract_ai_hints_blocks(original_field_val)
         hints_block = "".join(hints_blocks)
-        
-        # Remove the blocks to get the base text
-        base_text = re.sub(pattern, "", original_field_val)
-        
-        add_br = ""
-        if base_text.strip() != "":
-            add_br = "<br>"
-            
-        selected_formatted = selected.replace("\n", "<br>")
+
+        add_br = "<br>" if base_text.strip() != "" else ""
+        selected_formatted = _format_selected_for_field(selected)
         new_base_text = base_text + add_br + selected_formatted
-        
+
         if hints_block:
-            note[field] = new_base_text + hints_block
+            sep = ""
+            if new_base_text.strip() and not new_base_text.rstrip().lower().endswith(("<br>", "<br/>", "<br />")):
+                sep = "<br>"
+            note[field] = new_base_text + sep + hints_block
         else:
             note[field] = new_base_text
-            
+
         return col.update_note(note)
 
     add_fields_mod.add_context_menu = patched_add_context_menu
-    if dock_web_view_mod:
+    if dock_web_view_mod is not None:
         dock_web_view_mod.add_context_menu = patched_add_context_menu
-        
-        original_dock_context_menu = dock_web_view_mod.ResizableWebView.contextMenu
-        
+
+    if dock_web_view_mod is not None and original_dock_context_menu is not None:
         def new_dock_context_menu(self, webview, menu, *args, **kwargs):
+            try:
+                before_actions = set(menu.actions())
+            except Exception:
+                before_actions = set()
             original_dock_context_menu(self, webview, menu, *args, **kwargs)
-            selected = webview.page().selectedText()
-            if selected:
-                from aqt import mw, QAction
-                
-                cloze_action = QAction("🤖Explain cloze with AnkiTerminator", mw)
-                
-                def explain_cloze(selected_text):
-                    import re
-                    import unicodedata
-                    
-                    def is_delimiter(c):
-                        return unicodedata.category(c).startswith(('Z', 'P', 'S', 'C')) or c.isspace()
-                        
-                    def replace_standalone(text, ans, replacement):
-                        if not ans:
-                            return text
-                        escaped_ans = re.escape(ans)
-                        pattern = re.compile(escaped_ans, re.IGNORECASE)
-                        result = []
-                        last_idx = 0
-                        for match in pattern.finditer(text):
-                            start, end = match.span()
-                            
-                            # Check boundary before the match
-                            standalone_before = True
-                            if start > 0:
-                                char_before = text[start - 1]
-                                if not is_delimiter(ans[0]) and not is_delimiter(char_before):
-                                    standalone_before = False
-                                    
-                            # Check boundary after the match
-                            standalone_after = True
-                            if end < len(text):
-                                char_after = text[end]
-                                if not is_delimiter(ans[-1]) and not is_delimiter(char_after):
-                                    standalone_after = False
-                                    
-                            result.append(text[last_idx:start])
-                            if standalone_before and standalone_after:
-                                result.append(replacement)
-                            else:
-                                result.append(text[start:end])
-                            last_idx = end
-                        result.append(text[last_idx:])
-                        return "".join(result)
-                        
-                    processed_text = selected_text
-                    
-                    # 1. Direct raw braces replacement (if selection contains raw braces)
-                    def raw_cloze_replacer(match):
-                        hint = match.group(2)
-                        return f"[{hint.strip()}]" if hint and hint.strip() else "[...]"
-                    processed_text = re.sub(r'\{\{c\d+::(.*?)(?:::(.*?))?\}\}', raw_cloze_replacer, processed_text)
-                    
-                    # 2. Dynamic active cloze answer replacement based on current card
-                    if hasattr(mw, 'reviewer') and mw.reviewer.card:
+            # Actions the target just added are parented to long-lived objects
+            # by the target; reparent them to this menu so they die with it
+            # instead of accumulating on mw/webview for the whole session.
+            try:
+                for act in menu.actions():
+                    if act not in before_actions:
                         try:
-                            card = mw.reviewer.card
-                            note = card.note()
-                            cloze_num = card.ord + 1
-                            
-                            cloze_pattern = re.compile(r'\{\{c' + str(cloze_num) + r'::(.*?)(?:::(.*?))?\}\}', re.IGNORECASE)
-                            
-                            replacements = []
-                            for field_name, field_value in note.items():
-                                for match in cloze_pattern.finditer(field_value):
-                                    ans = match.group(1).strip()
-                                    hint = match.group(2)
-                                    if hint:
-                                        hint = hint.strip()
-                                    
-                                    # Strip HTML tags from the answer in case it has tags in the note field
-                                    ans_clean = re.sub(r'<[^>]+>', '', ans).strip()
-                                    
-                                    replacement_text = f"[{hint}]" if hint else "[...]"
-                                    
-                                    if ans_clean:
-                                        replacements.append((ans_clean, replacement_text))
-                                    if ans:
-                                        replacements.append((ans, replacement_text))
-                                        
-                            # Sort by length descending to replace longer phrases first
-                            replacements.sort(key=lambda x: len(x[0]), reverse=True)
-                            
-                            for ans, replacement_text in replacements:
-                                processed_text = replace_standalone(processed_text, ans, replacement_text)
-                        except Exception as e:
-                            companion_logger.log(f"[Explain Cloze] Error processing active cloze: {e}")
-                            
-                    self.explain_with_ankiteminator(processed_text)
-                    
-                cloze_action.triggered.connect(
-                    lambda _, selected_text=selected: explain_cloze(selected_text)
+                            act.setParent(menu)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+            selected = _snapshot_selected_text(webview)
+            if not selected or not selected.strip():
+                return
+            from aqt import mw, QAction
+            cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
+            if not cfg.get("enable_explain_cloze", True):
+                return
+
+            cloze_action = QAction("🤖Explain cloze with AnkiTerminator", menu)
+
+            def _explain_cloze_inner(selected_text):
+                processed_text = selected_text
+
+                def raw_cloze_replacer(match):
+                    hint = match.group(2)
+                    return f"[{hint.strip()}]" if hint and hint.strip() else "[...]"
+
+                processed_text = _re.sub(
+                    r'\{\{c\d+::(.*?)(?:::(.*?))?\}\}',
+                    raw_cloze_replacer, processed_text, flags=_re.DOTALL,
                 )
-                menu.addAction(cloze_action)
-                
+
+                # Censor every cloze answer present in the relevant note, not
+                # just the current card's: other deletions are revealed too.
+                notes = []
+                try:
+                    if getattr(mw, "state", None) == "review" and hasattr(mw, 'reviewer') and mw.reviewer.card:
+                        notes = [mw.reviewer.card.note()]
+                    else:
+                        editor = getattr(mw, "editor", None)
+                        editor_note = getattr(editor, "note", None) if editor is not None else None
+                        if editor_note is not None:
+                            notes = [editor_note]
+                except Exception:
+                    notes = []
+
+                replacements = {}
+                for note_obj in notes:
+                    try:
+                        field_values = list(note_obj.items())
+                    except Exception:
+                        continue
+                    numbers = set()
+                    for _fname, fvalue in field_values:
+                        for m in _re.finditer(r'\{\{c(\d+)::', fvalue or "", flags=_re.IGNORECASE):
+                            numbers.add(int(m.group(1)))
+                    for num in sorted(numbers):
+                        cloze_pattern = _re.compile(
+                            r'\{\{c' + str(num) + r'::(.*?)(?:::(.*?))?\}\}',
+                            flags=_re.IGNORECASE | _re.DOTALL,
+                        )
+                        for _fname, fvalue in field_values:
+                            for match in cloze_pattern.finditer(fvalue or ""):
+                                ans_clean = _normalize_cloze_answer(match.group(1))
+                                hint = (match.group(2) or "").strip()
+                                if ans_clean and ans_clean not in replacements:
+                                    replacements[ans_clean] = f"[{hint}]" if hint else "[...]"
+
+                for ans, replacement_text in sorted(replacements.items(), key=lambda kv: len(kv[0]), reverse=True):
+                    processed_text = _replace_standalone_text(processed_text, ans, replacement_text)
+
+                self.explain_with_ankiteminator(processed_text)
+
+            def explain_cloze(selected_text):
+                try:
+                    _explain_cloze_inner(selected_text)
+                except Exception as e:
+                    companion_logger.log(f"[Explain Cloze] Failed: {e}")
+
+            cloze_action.triggered.connect(
+                lambda _, selected_text=selected: explain_cloze(selected_text)
+            )
+            menu.addAction(cloze_action)
+
         dock_web_view_mod.ResizableWebView.contextMenu = new_dock_context_menu
+
+    # The target's restore_clipboard blindly overwrites the clipboard with
+    # its pre-send snapshot; if the user copied something else in between,
+    # that copy is clobbered. Only restore while the clipboard still holds
+    # the prompt the target itself put there.
+    if dock_web_view_mod is not None and original_restore_clipboard is not None:
+        def patched_restore_clipboard(self, *args, **kwargs):
+            try:
+                clipboard = getattr(self, "clipboard", None)
+                expected = getattr(self, "auto_send_prompt_text", None)
+                if clipboard is not None and expected and clipboard.text() != expected:
+                    companion_logger.log("[Context Menu] Skipping stale clipboard restore (clipboard changed since send).")
+                    try:
+                        self.original_clipboard_data = None
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                pass
+            return original_restore_clipboard(self, *args, **kwargs)
+
+        patched_restore_clipboard._companion_restore_patched = True
+        dock_web_view_mod.ResizableWebView.restore_clipboard = patched_restore_clipboard
 
     add_fields_mod.context_menu = patched_context_menu
     add_fields_mod._add_text_to_card = patched_add_text_to_card
+    add_fields_mod._companion_context_patched = True
     companion_logger.log("[Context Menu Patch] Successfully patched context_menu, _add_text_to_card, and ResizableWebView contextMenu!")
-
