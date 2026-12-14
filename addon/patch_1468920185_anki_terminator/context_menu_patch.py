@@ -117,13 +117,8 @@ def _extract_ai_hints_blocks(value):
     return result, blocks
 
 
-def _localize_selected_images(selected_html):
-    """Import data:/http(s) images into Anki media (best-effort, capped).
-
-    blob: URLs cannot be fetched from Python; they are dropped with a log
-    line rather than stored as dead references in the note. Failures leave
-    the original src untouched.
-    """
+def _localize_data_and_blob_images(selected_html):
+    """Synchronously import data: images and drop blob: images."""
     if not isinstance(selected_html, str) or "<img" not in selected_html.lower():
         return selected_html
     try:
@@ -131,7 +126,6 @@ def _localize_selected_images(selected_html):
         import base64 as _b64
         import hashlib as _hashlib
         import mimetypes as _mimetypes
-        import urllib.request as _urlrequest
     except Exception:
         return selected_html
 
@@ -155,15 +149,6 @@ def _localize_selected_images(selected_html):
             elif src.startswith("blob:"):
                 companion_logger.log("[Context Menu] Dropping blob: image (cannot be imported from Python).")
                 new_src = ""
-            elif src.startswith(("http://", "https://")):
-                req = _urlrequest.Request(src, headers={"User-Agent": "Mozilla/5.0"})
-                with _urlrequest.urlopen(req, timeout=4) as resp:
-                    mime = resp.headers.get_content_type() or "image/png"
-                    data = resp.read(25 * 1024 * 1024)
-                if data:
-                    ext = _mimetypes.guess_extension(mime) or ".png"
-                    fname = "pasted-" + _hashlib.sha256(data).hexdigest()[:12] + ext
-                    new_src = mw.col.media.write_data(fname, data)
         except Exception as e:
             companion_logger.log(f"[Context Menu] Image localization failed ({src[:60]}...): {e}")
             new_src = None
@@ -175,6 +160,98 @@ def _localize_selected_images(selected_html):
         count += 1
     out.append(selected_html[last:])
     return "".join(out)
+
+
+_IMAGE_FETCH_POOL = None
+
+
+def _fetch_remote_image(url):
+    import urllib.request as _urlrequest
+    req = _urlrequest.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with _urlrequest.urlopen(req, timeout=4) as resp:
+        mime = resp.headers.get_content_type() or "image/png"
+        return mime, resp.read(25 * 1024 * 1024)
+
+
+def _localize_selected_images_async(selected_html, done):
+    """Import data:/blob: images now; fetch http(s) images off-thread.
+
+    Remote fetches run in a small thread pool and completion is polled on
+    the GUI thread with QTimer, so a slow image server cannot freeze Anki
+    during a paste. Unfinished fetches after ~10s keep their remote src.
+    """
+    html2 = _localize_data_and_blob_images(selected_html)
+    if not isinstance(html2, str) or "<img" not in html2.lower():
+        done(html2)
+        return
+    pattern = _re.compile(r"(<img\b[^>]*\bsrc\s*=\s*)([\"'])(https?://.*?)\2", _re.IGNORECASE)
+    urls = []
+    for match in pattern.finditer(html2):
+        if match.group(3) not in urls:
+            urls.append(match.group(3))
+    if not urls:
+        done(html2)
+        return
+
+    global _IMAGE_FETCH_POOL
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        if _IMAGE_FETCH_POOL is None:
+            _IMAGE_FETCH_POOL = ThreadPoolExecutor(max_workers=2)
+        futures = {url: _IMAGE_FETCH_POOL.submit(_fetch_remote_image, url) for url in urls[:10]}
+    except Exception as e:
+        companion_logger.log(f"[Context Menu] Remote image fetch unavailable: {e}")
+        done(html2)
+        return
+
+    from aqt.qt import QTimer
+    import time as _time
+    deadline = _time.monotonic() + 10
+
+    def _finish():
+        try:
+            from aqt import mw
+            import hashlib as _hashlib
+            import mimetypes as _mimetypes
+            replacements = {}
+            for url, fut in futures.items():
+                if not fut.done() or fut.cancelled():
+                    continue
+                try:
+                    mime, data = fut.result()
+                except Exception as e:
+                    companion_logger.log(f"[Context Menu] Remote image fetch failed ({url[:60]}...): {e}")
+                    continue
+                if not data:
+                    continue
+                ext = _mimetypes.guess_extension(mime) or ".png"
+                fname = "pasted-" + _hashlib.sha256(data).hexdigest()[:12] + ext
+                try:
+                    replacements[url] = mw.col.media.write_data(fname, data)
+                except Exception as e:
+                    companion_logger.log(f"[Context Menu] Remote image import failed: {e}")
+            if replacements:
+                out = []
+                last = 0
+                for match in pattern.finditer(html2):
+                    src = match.group(3)
+                    if src in replacements:
+                        out.append(html2[last:match.start(3)])
+                        out.append(replacements[src])
+                        last = match.end(3)
+                out.append(html2[last:])
+                html2 = "".join(out)
+        except Exception as e:
+            companion_logger.log(f"[Context Menu] Remote image localization failed: {e}")
+        done(html2)
+
+    def _poll():
+        if all(f.done() for f in futures.values()) or _time.monotonic() > deadline:
+            _finish()
+        else:
+            QTimer.singleShot(250, _poll)
+
+    QTimer.singleShot(250, _poll)
 
 
 # JavaScript snippet to extract the selected HTML content preserving styling/formatting
@@ -641,60 +718,62 @@ def on_add_to_new_card(webview):
             return
 
         selected_html = sanitize_latex_in_text(selected_html)
-        selected_html = _localize_selected_images(selected_html)
+        def _proceed(localized_html):
+            selected_html = localized_html
 
-        from aqt import mw, dialogs
+            from aqt import mw, dialogs
 
-        current_deck_id = None
-        if getattr(mw, "state", None) == "review" and hasattr(mw, 'reviewer') and mw.reviewer.card:
-            card = mw.reviewer.card
-            current_deck_id = card.odid if (hasattr(card, 'odid') and card.odid) else card.did
+            current_deck_id = None
+            if getattr(mw, "state", None) == "review" and hasattr(mw, 'reviewer') and mw.reviewer.card:
+                card = mw.reviewer.card
+                current_deck_id = card.odid if (hasattr(card, 'odid') and card.odid) else card.did
 
-        add_cards = dialogs.open("AddCards", mw)
-        editor = getattr(add_cards, "editor", None)
-        note = getattr(editor, "note", None) if editor is not None else None
-        if not note:
-            companion_logger.log("[Context Menu] Add to new card: no note available in AddCards.")
-            return
+            add_cards = dialogs.open("AddCards", mw)
+            editor = getattr(add_cards, "editor", None)
+            note = getattr(editor, "note", None) if editor is not None else None
+            if not note:
+                companion_logger.log("[Context Menu] Add to new card: no note available in AddCards.")
+                return
 
-        # Never append to (or overwrite) a draft the user already typed.
-        def _has_content(value):
-            return bool(_re.sub(r"<[^>]+>", "", value or "").strip())
+            # Never append to (or overwrite) a draft the user already typed.
+            def _has_content(value):
+                return bool(_re.sub(r"<[^>]+>", "", value or "").strip())
 
-        if any(_has_content(note[field_name]) for field_name in note.keys()):
-            companion_logger.log("[Context Menu] Add to new card: AddCards already has unsaved content; leaving it untouched.")
-            try:
-                from aqt.utils import tooltip
-                tooltip("AddCards already has unsaved text — clear it first, or paste manually.")
-            except Exception:
-                pass
-            return
-
-        if current_deck_id:
-            if hasattr(add_cards, 'set_deck'):
+            if any(_has_content(note[field_name]) for field_name in note.keys()):
+                companion_logger.log("[Context Menu] Add to new card: AddCards already has unsaved content; leaving it untouched.")
                 try:
-                    add_cards.set_deck(current_deck_id)
-                except Exception as e:
-                    companion_logger.log(f"[Context Menu] set_deck failed: {e}")
-            else:
-                chooser = getattr(add_cards, 'deck_chooser', getattr(add_cards, 'deckChooser', None))
-                if chooser and hasattr(chooser, 'selected_deck_id'):
+                    from aqt.utils import tooltip
+                    tooltip("AddCards already has unsaved text — clear it first, or paste manually.")
+                except Exception:
+                    pass
+                return
+
+            if current_deck_id:
+                if hasattr(add_cards, 'set_deck'):
                     try:
-                        chooser.selected_deck_id = current_deck_id
-                    except Exception:
-                        pass
+                        add_cards.set_deck(current_deck_id)
+                    except Exception as e:
+                        companion_logger.log(f"[Context Menu] set_deck failed: {e}")
+                else:
+                    chooser = getattr(add_cards, 'deck_chooser', getattr(add_cards, 'deckChooser', None))
+                    if chooser and hasattr(chooser, 'selected_deck_id'):
+                        try:
+                            chooser.selected_deck_id = current_deck_id
+                        except Exception:
+                            pass
 
-        first_field = note.keys()[0]
-        note[first_field] = selected_html
-        try:
-            if hasattr(editor, "loadNoteKeepingFocus"):
-                editor.loadNoteKeepingFocus()
-            elif hasattr(editor, "load_note"):
-                editor.load_note(note)
-        except Exception as e:
-            companion_logger.log(f"[Context Menu] Add to new card reload failed: {e}")
-        companion_logger.log(f"[Context Menu] Added selection to new card window (field: {first_field})")
+            first_field = note.keys()[0]
+            note[first_field] = selected_html
+            try:
+                if hasattr(editor, "loadNoteKeepingFocus"):
+                    editor.loadNoteKeepingFocus()
+                elif hasattr(editor, "load_note"):
+                    editor.load_note(note)
+            except Exception as e:
+                companion_logger.log(f"[Context Menu] Add to new card reload failed: {e}")
+            companion_logger.log(f"[Context Menu] Added selection to new card window (field: {first_field})")
 
+        _localize_selected_images_async(selected_html, _proceed)
     _run_extraction(webview, callback, "Add to new card")
 
 
@@ -796,10 +875,12 @@ def patch(add_fields_mod, dock_web_view_mod=None):
                 return
 
             selected_html = sanitize_latex_in_text(selected_html)
-            selected_html = _localize_selected_images(selected_html)
-            companion_logger.log(f"[Context Menu] Sending processed text to field '{field}' ({len(selected_html)} chars)")
-            add_fields_mod.launch_bg_note_processing(note, field, selected_html)
+            def _proceed(localized_html):
+                selected_html = localized_html
+                companion_logger.log(f"[Context Menu] Sending processed text to field '{field}' ({len(selected_html)} chars)")
+                add_fields_mod.launch_bg_note_processing(note, field, selected_html)
 
+            _localize_selected_images_async(selected_html, _proceed)
         _run_extraction(webview, callback, "Paste to field")
 
     def patched_add_text_to_card(note, field, selected, col):

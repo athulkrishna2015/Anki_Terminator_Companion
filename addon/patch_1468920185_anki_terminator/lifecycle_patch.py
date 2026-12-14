@@ -82,6 +82,8 @@ def extract_card_media(html_text):
         media_root = os.path.realpath(media_dir)
     except Exception:
         return out
+    seen_paths = set()
+    total_bytes = 0
     for match in _MEDIA_REF_RE.finditer(html_text):
         try:
             raw = unquote(match.group(2).strip())
@@ -95,9 +97,13 @@ def extract_card_media(html_text):
                 continue
             if not os.path.isfile(path):
                 continue
-            size = os.path.getsize(path)
-            if size == 0 or size > _MEDIA_MAX_BYTES:
+            if path in seen_paths:
                 continue
+            seen_paths.add(path)
+            size = os.path.getsize(path)
+            if size == 0 or size > _MEDIA_MAX_BYTES or total_bytes + size > 50 * 1024 * 1024:
+                continue
+            total_bytes += size
             with open(path, "rb") as fh:
                 data = fh.read()
             mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
@@ -483,57 +489,41 @@ def patch(dock_web_view_mod):
         # Try to suppress original loading overlay immediately and periodically
         def hide_original_loading(sidebar):
             try:
-                # Find ALL widgets that are children of the sidebar
+                # Targeted: the target add-on's branded loading screen is
+                # sidebar.grey_widget (with the patron label inside it).
+                # Hide only that, plus any widget *explicitly* named as a
+                # loading indicator. The previous heuristic hid any large
+                # pixmap QLabel intersecting the webview and zero-sized it
+                # permanently -- a false positive could destroy real content
+                # for the whole session.
+                grey = getattr(sidebar, "grey_widget", None)
+                if grey is not None:
+                    try:
+                        if grey.isVisible():
+                            grey.hide()
+                            if not hasattr(sidebar, "_logged_loading_hide"):
+                                companion_logger.log("[Lifecycle Patch] Hid original loading widget (grey_widget).")
+                                sidebar._logged_loading_hide = True
+                    except Exception:
+                        pass
+                    return
+
+                own = {
+                    id(getattr(sidebar, attr, None))
+                    for attr in ("progress_bar", "snapshot_label", "btn_back", "btn_forward", "btn_reload", "btn_home", "address_bar", "search_control", "webview")
+                }
                 for child in sidebar.findChildren(QWidget):
-                    # NEVER hide our own components or critical UI parts
-                    if child in [getattr(sidebar, "progress_bar", None), getattr(sidebar, "snapshot_label", None)]:
+                    if id(child) in own:
                         continue
-                    if child in [sidebar.btn_back, sidebar.btn_forward, sidebar.btn_reload, sidebar.btn_home, sidebar.address_bar, sidebar.search_control]:
-                        continue
-                    if child == sidebar.webview:
-                        continue
-                    
-                    classname = child.metaObject().className().lower()
-                    # Protect main UI types unless they are explicitly named 'loading'
-                    if any(c in classname for c in ["qtoolbar", "qmenubar", "qlineedit", "qpushbutton", "qscrollbar"]):
-                        # Only hide if the name EXPLICITLY contains loading (not just 'bar' or 'wait')
-                        oname = child.objectName().lower()
-                        if "loading" not in oname:
-                            continue
-                    
-                    oname = child.objectName().lower()
-                    text = ""
-                    if hasattr(child, "text") and callable(child.text):
-                        try: text = child.text().lower()
-                        except: pass
-                    
-                    # Keywords from the screenshot and common loading patterns
-                    keywords = ["loading", "spinner", "overlay", "wait", "mask", "shigeyuki", "patron", "created by", "become a"]
-                    is_loading = any(k in oname or k in text or k in classname for k in keywords)
-                    
-                    # Specifically target any other progress bars or large labels with images in webview area
-                    if not is_loading:
-                        if classname == "qprogressbar":
-                            is_loading = True
-                        elif isinstance(child, QLabel):
-                            if (child.pixmap() and not child.pixmap().isNull()) or child.movie():
-                                if child.width() > 50 and child.height() > 50:
-                                    if sidebar.webview.geometry().intersects(child.geometry()):
-                                        is_loading = True
-                    
-                    if is_loading:
-                        if not hasattr(sidebar, "_logged_loading_hide"):
-                            companion_logger.log(f"[Lifecycle Patch] Killing original loading widget: {classname} | {oname} (text: {text})")
+                    oname = (child.objectName() or "").lower()
+                    if "loading" in oname or "spinner" in oname:
                         child.hide()
-                        child.setMaximumSize(0, 0)
-                        # Patch show() to prevent it coming back
-                        if not hasattr(child, "_companion_hidden"):
-                            child.show = lambda: None
-                            child._companion_hidden = True
-                sidebar._logged_loading_hide = True
+                        if not hasattr(sidebar, "_logged_loading_hide"):
+                            companion_logger.log(f"[Lifecycle Patch] Hid loading widget '{oname}'.")
+                            sidebar._logged_loading_hide = True
             except Exception as e:
                 companion_logger.log(f"[Lifecycle Patch] hide_original_loading failed: {e}")
-            
+
         hide_original_loading(self)
         QTimer.singleShot(2000, lambda: hide_original_loading(self))
             
@@ -1294,6 +1284,8 @@ def patch(dock_web_view_mod):
         if (inputs.length) {
             for (var k = 0; k < inputs.length; k++) {
                 try {
+                    // A retry must not attach the same files twice.
+                    if (inputs[k].files && inputs[k].files.length) continue;
                     inputs[k].files = dt.files;
                     inputs[k].dispatchEvent(new Event('change', { bubbles: true }));
                 } catch (e) {}
@@ -1877,7 +1869,10 @@ def patch(dock_web_view_mod):
                 thaw_sidebar(self)
                 start_response_monitoring(self)
                 result = original_auto_click_v4(self, *args, **kwargs)
+                # Two attempts: the composer/file input may not exist yet at
+                # 350ms; the JS guard prevents double-attachment on retry.
                 QTimer.singleShot(350, lambda: attach_card_media(self, selector))
+                QTimer.singleShot(1200, lambda: attach_card_media(self, selector))
                 return result
 
             if defer_send_until_restored(self, run_send):
