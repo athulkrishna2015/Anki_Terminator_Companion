@@ -14,7 +14,6 @@ This file ships with the addon and provides initial values for fresh installs.
     "enable_adblocker_optimization": true,
     "enable_css_optimization": true,
     "enable_html_cleanup": true,
-    "enable_image_pasting": true,
     "enable_ai_hints_optimization": true,
     "enable_right_click_hints_preservation": true,
     "enable_add_to_new_card": true,
@@ -26,6 +25,8 @@ This file ships with the addon and provides initial values for fresh installs.
     "search_engine": "Google",
     "custom_search_url": "https://www.google.com/search?q=",
     "deep_freeze_seconds": 600,
+    "enable_explain_cloze": true,
+    "enable_card_media": false,
     "send_multiple_fields": false
 }
 ```
@@ -44,7 +45,6 @@ This file ships with the addon and provides initial values for fresh installs.
 | `enable_html_cleanup` | `bool` | `true` | Strips HTML tags from card fields before sending prompts to AI, preserving clean text and LaTeX. |
 | `enable_ai_hints_optimization` | `bool` | `true` | Fast-path bypass for AI-Hints regex scans when no hints are present in the field text. |
 | `enable_right_click_hints_preservation` | `bool` | `true` | Preserves AI-Hints JSON data blocks at the end of fields during right-click context menu inserts. |
-| `enable_image_pasting` | `bool` | `true` | Automatic image clipboard pasting (legacy feature, mostly handled by original addon now). |
 
 ### Feature Toggles
 

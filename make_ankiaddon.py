@@ -31,31 +31,55 @@ def load_gitignore_patterns(root_dir: Path) -> list[str]:
             patterns.append(line)
     return patterns
 
-def is_ignored(path: Path, root_dir: Path, patterns: list[str]) -> bool:
+def _segments_match(path_segs, pat_segs):
+    """Segment-wise fnmatch where * does not cross / and ** spans segments."""
+    if not pat_segs:
+        return not path_segs
+    head, rest = pat_segs[0], pat_segs[1:]
+    if head == "**":
+        return any(_segments_match(path_segs[i:], rest) for i in range(len(path_segs) + 1))
+    if not path_segs:
+        return False
+    return fnmatch.fnmatchcase(path_segs[0], head) and _segments_match(path_segs[1:], rest)
+
+
+def is_ignored(path: Path, root_dir: Path, patterns: list[str], is_dir: bool = False) -> bool:
     rel_path = path.relative_to(root_dir).as_posix()
     parts = rel_path.split("/")
-    
-    # Exclude standard built-in git files unconditionally
+
     if ".git" in parts:
         return True
-        
-    for pattern in patterns:
-        p = pattern
-        is_dir_only = p.endswith("/")
-        if is_dir_only:
-            p = p[:-1]
-            
-        # 1. Match full relative path or any individual part/sub-path
-        if fnmatch.fnmatch(rel_path, p) or any(fnmatch.fnmatch(part, p) for part in parts):
-            return True
-            
-        # 2. Match directory prefix (e.g. pattern is 'scratch' and path is 'scratch/file.txt')
-        for i in range(1, len(parts) + 1):
-            sub_path = "/".join(parts[:i])
-            if fnmatch.fnmatch(sub_path, p):
-                return True
-                
-    return False
+
+    ignored = False
+    for raw in patterns:
+        negated = raw.startswith("!")
+        pat = raw[1:] if negated else raw
+        dir_only = pat.endswith("/")
+        pat = pat.strip("/")
+        if not pat:
+            continue
+        pat_segs = pat.split("/")
+        matched = False
+        if "/" in pat:
+            # Anchored path: match the full path or any ancestor directory.
+            for i in range(1, len(parts) + 1):
+                if _segments_match(parts[:i], pat_segs):
+                    if dir_only and not is_dir and i == len(parts):
+                        continue
+                    matched = True
+                    break
+        else:
+            for idx, seg in enumerate(parts):
+                is_last = idx == len(parts) - 1
+                if dir_only and is_last and not is_dir:
+                    continue
+                if fnmatch.fnmatchcase(seg, pat):
+                    matched = True
+                    break
+        if matched:
+            ignored = not negated
+    return ignored
+
 
 def artifact_names(
     addon_name: str,
@@ -87,7 +111,6 @@ def resolve_build_version(
     return version
 
 def create_ankiaddon(explicit_version: str | None = None) -> int:
-    # Get the project root and addon directory
     root_dir = Path(__file__).resolve().parent
     addon_path = root_dir / ADDON_DIR
 
@@ -102,57 +125,57 @@ def create_ankiaddon(explicit_version: str | None = None) -> int:
         return 1
 
     zip_name, final_name = artifact_names(ADDON_NAME, build_version)
-
-    # Clean up any existing .ankiaddon files in the root directory first to keep it tidy
-    for f in root_dir.glob("*.ankiaddon"):
-        try:
-            os.remove(f)
-        except Exception:
-            pass
-
-    # Load gitignore patterns to filter files dynamically
+    zip_path = root_dir / zip_name
+    final_path = root_dir / final_name
     gitignore_patterns = load_gitignore_patterns(root_dir)
 
     print(f"Creating {final_name} from {ADDON_DIR} using .gitignore rules...")
 
-    with zipfile.ZipFile(zip_name, 'w', zipfile.ZIP_DEFLATED) as zipf:
-        # Walk through the addon directory specifically
-        for root, dirs, files in os.walk(addon_path):
-            # Prune directories in-place using gitignore
-            pruned_dirs = []
-            for d in dirs:
-                dir_path = Path(root) / d
-                if not is_ignored(dir_path, root_dir, gitignore_patterns):
-                    pruned_dirs.append(d)
-            dirs[:] = pruned_dirs
-            
-            for file in files:
-                file_path = Path(root) / file
-                
-                # Check if file matches gitignore rules
-                if is_ignored(file_path, root_dir, gitignore_patterns):
-                    continue
-                
-                # Skip build scripts and docs specifically
-                if file in ['bump.py', 'make_ankiaddon.py', 'DEVELOPMENT.md']:
-                    continue
-                
-                # Skip proxy binaries by matching prefix (since these are built binary artifacts)
-                # Keep only what is not gitignored or is actual source
-                if any(file.startswith(n) for n in ['antigravity-proxy-linux', 'antigravity-proxy-windows', 'antigravity-proxy-darwin']):
-                    continue
-                
-                # Calculate the path relative to the 'addon/' folder 
-                # so that __init__.py is at the root of the zip
-                archive_name = file_path.relative_to(addon_path)
-                zipf.write(file_path, archive_name)
+    # Build to a temp name first; only replace existing artifacts once the
+    # new package is known-good, and resolve outputs against the repo root
+    # (not the caller's CWD).
+    tmp_path = root_dir / f".{zip_name}.tmp"
+    try:
+        with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            for root, dirs, files in os.walk(addon_path):
+                pruned_dirs = []
+                for d in dirs:
+                    dir_path = Path(root) / d
+                    if not is_ignored(dir_path, root_dir, gitignore_patterns, is_dir=True):
+                        pruned_dirs.append(d)
+                dirs[:] = pruned_dirs
 
-    # Rename to .ankiaddon
-    if os.path.exists(final_name):
-        os.remove(final_name)
-    os.rename(zip_name, final_name)
-    print(f"Successfully created: {final_name}")
+                for file in files:
+                    file_path = Path(root) / file
+                    if is_ignored(file_path, root_dir, gitignore_patterns):
+                        continue
+                    # Build-tool skips apply only at the archive root.
+                    if file_path.parent == addon_path and file in ['bump.py', 'make_ankiaddon.py', 'DEVELOPMENT.md']:
+                        continue
+                    if file_path.parent == addon_path and any(file.startswith(n) for n in ['antigravity-proxy-linux', 'antigravity-proxy-windows', 'antigravity-proxy-darwin']):
+                        continue
+                    archive_name = file_path.relative_to(addon_path)
+                    info = zipfile.ZipInfo(archive_name.as_posix(), date_time=(1980, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = 0o100644 << 16
+                    zipf.writestr(info, file_path.read_bytes())
+    except Exception as e:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        print(f"Error: packaging failed: {e}")
+        return 1
+
+    for old in root_dir.glob("*.ankiaddon"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    os.replace(tmp_path, final_path)
+    print(f"Successfully created: {final_path}")
     return 0
+
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(

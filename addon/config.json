@@ -3,7 +3,6 @@
     "enable_adblocker_optimization": true,
     "enable_css_optimization": true,
     "enable_html_cleanup": true,
-    "enable_image_pasting": true,
     "enable_ai_hints_optimization": true,
     "enable_right_click_hints_preservation": true,
     "enable_add_to_new_card": true,
@@ -16,5 +15,6 @@
     "custom_search_url": "https://www.google.com/search?q=",
     "deep_freeze_seconds": 600,
     "send_multiple_fields": false,
-    "enable_card_media": false
+    "enable_card_media": false,
+    "enable_explain_cloze": true
 }

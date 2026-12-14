@@ -118,8 +118,18 @@ class SupportTabMixin:
                 if clipboard:
                     clipboard.setText(addr)
                     btn.setText("Copied!")
-                    from aqt.qt import QTimer
-                    QTimer.singleShot(2000, lambda: btn.setText("Copy"))
+                    from aqt.qt import QTimer, QPointer
+                    ptr = QPointer(btn)
+
+                    def _restore():
+                        target = ptr.data()
+                        if target is not None:
+                            try:
+                                target.setText("Copy")
+                            except RuntimeError:
+                                pass
+
+                    QTimer.singleShot(2000, _restore)
             
             copy_btn.clicked.connect(on_copy)
             
@@ -137,12 +147,16 @@ class SupportTabMixin:
         return self.support_tab
 
     def load_supporter_state(self):
-        meta = mw.addonManager.addonMeta(ADDON_PACKAGE)
+        meta = mw.addonManager.addonMeta(ADDON_PACKAGE) or {}
+        if not isinstance(meta, dict):
+            meta = {}
         self.supporter_check.blockSignals(True)
-        self.supporter_check.setChecked(meta.get("supporter_opt_out", False))
+        self.supporter_check.setChecked(bool(meta.get("supporter_opt_out", False)))
         self.supporter_check.blockSignals(False)
 
     def on_supporter_check_toggled(self, checked):
-        meta = mw.addonManager.addonMeta(ADDON_PACKAGE)
-        meta["supporter_opt_out"] = checked
+        meta = mw.addonManager.addonMeta(ADDON_PACKAGE) or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        meta["supporter_opt_out"] = bool(checked)
         mw.addonManager.writeAddonMeta(ADDON_PACKAGE, meta)

@@ -1,6 +1,7 @@
 import json
 import re
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def validate_version(version_string: str) -> str:
         raise ValueError(
             f"Invalid version '{version_string}'. Expected format: major.minor[.patch]"
         )
-    return normalized
+    return ".".join(str(int(part)) for part in normalized.split("."))
 
 
 def sync_version(version_string: str, addon_root: Path) -> None:
@@ -37,12 +38,26 @@ def sync_version(version_string: str, addon_root: Path) -> None:
 
     manifest["version"] = version_string
     manifest["human_version"] = version_string
-    with manifest_path.open("w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
-        f.write("\n")
 
+    # Write via temp files + atomic rename so a crash mid-write cannot leave
+    # a truncated manifest.json. VERSION is replaced first because
+    # read_current_version() treats it as authoritative.
     version_path = addon_root / "VERSION"
-    version_path.write_text(f"{version_string}\n", encoding="utf-8")
+    manifest_tmp = addon_root / f".manifest.json.tmp{os.getpid()}"
+    version_tmp = addon_root / f".VERSION.tmp{os.getpid()}"
+    try:
+        with manifest_tmp.open("w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+            f.write("\n")
+        version_tmp.write_text(f"{version_string}\n", encoding="utf-8")
+        os.replace(version_tmp, version_path)
+        os.replace(manifest_tmp, manifest_path)
+    finally:
+        for tmp in (manifest_tmp, version_tmp):
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 def normalize_bump_part(part: str) -> str:
     normalized = (part or "").strip().lower()
@@ -57,7 +72,7 @@ def normalize_bump_part(part: str) -> str:
 def increment_version(version_string: str, bump_part: str = "patch") -> str:
     part = normalize_bump_part(bump_part)
     if VERSION_RE.fullmatch(part):
-        return part
+        return validate_version(part)
     parts = version_string.split(".")
     try:
         major = int(parts[0])
@@ -108,7 +123,7 @@ def bump_version(addon_dir: Path = Path("addon"), bump_part: str = "patch") -> i
         part = normalize_bump_part(bump_part)
         current_version = read_current_version(addon_dir)
         new_version = increment_version(current_version, part)
-        print(f"Bumping {part} version: {current_version} → {new_version}")
+        print(f"Bumping {part} version: {current_version} -> {new_version}")
         sync_version(new_version, addon_dir)
         print(f"Successfully updated manifest.json and VERSION to {new_version}")
         return 0
@@ -128,14 +143,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--addon-dir",
-        default="addon",
-        help="Path to the addon directory (default: addon).",
+        default=None,
+        help="Path to the addon directory (default: addon/ next to this script).",
     )
     return parser.parse_args(argv[1:])
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    return bump_version(Path(args.addon_dir), args.part)
+    addon_dir = Path(args.addon_dir) if args.addon_dir else Path(__file__).resolve().parent / "addon"
+    return bump_version(addon_dir, args.part)
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv))

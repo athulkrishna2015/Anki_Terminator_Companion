@@ -8,7 +8,8 @@ from .logger import companion_logger
 
 class CompanionConfigDialog(QDialog, SupportTabMixin):
     def __init__(self, parent=None):
-        super().__init__(mw)
+        super().__init__(parent if parent is not None else mw)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowTitle("Terminator Companion Config")
         self.resize(550, 480)
         self.config = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
@@ -47,28 +48,62 @@ class CompanionConfigDialog(QDialog, SupportTabMixin):
 
     def save_config(self):
         settings = self.general_tab.get_settings()
-        self.config.update(settings)
-
-        mw.addonManager.writeConfig(__name__.split(".")[0], self.config)
+        errors = []
+        try:
+            # Re-read fresh state so keys changed elsewhere while this dialog
+            # was open are not reverted by our stale snapshot.
+            fresh = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
+            fresh.update(settings)
+            self.config = fresh
+            mw.addonManager.writeConfig(__name__.split(".")[0], self.config)
+        except Exception as e:
+            errors.append(str(e))
+            companion_logger.log(f"[Config] Save failed: {e}")
 
         # Sync to Anki Terminator config
         send_multiple = settings.get("send_multiple_fields", False)
-        installed_addons = mw.addonManager.allAddons()
+        try:
+            installed_addons = mw.addonManager.allAddons()
+        except Exception:
+            installed_addons = []
         for target_id in ["1468920185", "1448033349"]:
             if target_id in installed_addons:
-                anki_terminator_config = mw.addonManager.getConfig(target_id) or {}
-                anki_terminator_config["send_multiple_fields"] = send_multiple
-                mw.addonManager.writeConfig(target_id, anki_terminator_config)
+                try:
+                    anki_terminator_config = mw.addonManager.getConfig(target_id) or {}
+                    anki_terminator_config["send_multiple_fields"] = send_multiple
+                    mw.addonManager.writeConfig(target_id, anki_terminator_config)
+                except Exception as e:
+                    errors.append(str(e))
+                    companion_logger.log(f"[Config] Sync to {target_id} failed: {e}")
 
-        QMessageBox.information(self, "Success", "Settings saved successfully!\nPlease restart Anki for changes to take effect.")
+        if errors:
+            QMessageBox.warning(self, "Save incomplete", "Some settings could not be saved:\n" + "\n".join(errors))
+        else:
+            QMessageBox.information(self, "Success", "Settings saved successfully!\nPlease restart Anki for changes to take effect.")
 
     def closeEvent(self, event):
-        self.logs_tab.disconnect_logger()
-        if hasattr(mw, "_companion_config_dialog"):
-            mw._companion_config_dialog = None
+        try:
+            self.logs_tab.disconnect_logger()
+        except Exception:
+            pass
+        for attr in ("_companion_config_dialog", "_companion_support_dialog"):
+            try:
+                if getattr(mw, attr, None) is self:
+                    setattr(mw, attr, None)
+            except Exception:
+                pass
         event.accept()
 
 def show_config_dialog(parent=None):
+    existing = getattr(mw, "_companion_config_dialog", None)
+    if existing is not None:
+        try:
+            if existing.isVisible():
+                existing.raise_()
+                existing.activateWindow()
+                return
+        except Exception:
+            pass
     dialog = CompanionConfigDialog(parent)
     mw._companion_config_dialog = dialog
     dialog.show()

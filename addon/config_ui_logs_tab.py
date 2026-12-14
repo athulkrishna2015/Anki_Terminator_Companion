@@ -58,6 +58,22 @@ class LogsTab(QWidget):
         self.log_text.moveCursor(QTextCursor.MoveOperation.End)
 
     def on_log_added(self, line):
+        # Logger callbacks can fire on any thread (e.g. the ad-blocker's
+        # network thread). Widget mutation must happen on the GUI thread.
+        try:
+            app = QApplication.instance()
+            if app is not None and QThread.currentThread() is not app.thread():
+                QMetaObject.invokeMethod(self, "_append_line_qt", Qt.ConnectionType.QueuedConnection, Q_ARG(str, line))
+                return
+        except Exception:
+            pass
+        self._append_line(line)
+
+    @pyqtSlot(str)
+    def _append_line_qt(self, line):
+        self._append_line(line)
+
+    def _append_line(self, line):
         if not line:
             self.log_text.setPlainText("")
         else:
@@ -68,6 +84,8 @@ class LogsTab(QWidget):
 
     def copy_logs(self):
         clipboard = QGuiApplication.clipboard()
+        if clipboard is None:
+            return
         clipboard.setText(self.log_text.toPlainText())
         QToolTip.showText(self.copy_btn.mapToGlobal(QPoint(0, 0)), "Logs copied to clipboard!")
 

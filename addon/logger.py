@@ -2,57 +2,78 @@
 import os
 import queue
 import threading
+from collections import deque
 from datetime import datetime
+
+_MAX_LOG_LINES = 5000
+_MAX_LOG_BYTES = 5 * 1024 * 1024
+
 
 class CompanionLogger:
     def __init__(self):
-        self.logs = []
+        self.logs = deque(maxlen=_MAX_LOG_LINES)
         self._callbacks = []
-        
-        # Path to companion.log inside the addon folder
+        self._callbacks_lock = threading.Lock()
+
         self.log_file_path = os.path.join(os.path.dirname(__file__), "companion.log")
-        
-        # Thread-safe queue for asynchronous disk logging
         self.log_queue = queue.Queue()
-        
-        # Start background worker thread to manage log file lifecycle without affecting UI
+
         self.log_thread = threading.Thread(target=self._log_worker, daemon=True)
         self.log_thread.start()
 
     def _log_worker(self):
-        # Truncate/clear the log file instantly on startup
+        # Truncate on startup, but never die if that fails (locked file,
+        # read-only dir): keep consuming so the queue cannot grow unbounded.
         try:
             with open(self.log_file_path, "w", encoding="utf-8") as f:
                 f.write("")
         except Exception as e:
-            print(f"[Companion] Failed to truncate log file on startup: {e}")
-            return
-
-        # Continuous asynchronous write consumer loop
-        while True:
             try:
-                line = self.log_queue.get()
+                print(f"[Companion] Failed to truncate log file on startup: {e}")
+            except Exception:
+                pass
+
+        while True:
+            line = self.log_queue.get()
+            try:
                 if line == "__CLEAR__":
                     with open(self.log_file_path, "w", encoding="utf-8") as f:
                         f.write("")
                 else:
-                    with open(self.log_file_path, "a", encoding="utf-8") as f:
-                        f.write(line + "\n")
-                self.log_queue.task_done()
+                    try:
+                        if os.path.getsize(self.log_file_path) > _MAX_LOG_BYTES:
+                            with open(self.log_file_path, "w", encoding="utf-8") as f:
+                                f.write(line + "\n")
+                        else:
+                            with open(self.log_file_path, "a", encoding="utf-8") as f:
+                                f.write(line + "\n")
+                    except OSError:
+                        with open(self.log_file_path, "a", encoding="utf-8") as f:
+                            f.write(line + "\n")
             except Exception as e:
-                print(f"[Companion] Log file write error: {e}")
+                try:
+                    print(f"[Companion] Log file write error: {e}")
+                except Exception:
+                    pass
+            finally:
+                self.log_queue.task_done()
 
     def log(self, message):
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         log_line = f"[{timestamp}] {message}"
         self.logs.append(log_line)
-        print(log_line)
-        
-        # Send to background thread for non-blocking file write
+        try:
+            print(log_line)
+        except Exception:
+            # e.g. UnicodeEncodeError on cp1252 consoles must never raise
+            # into the caller (many call sites are not in try blocks).
+            pass
+
         self.log_queue.put(log_line)
-        
-        # Live trigger for GUI log updates
-        for cb in self._callbacks:
+
+        with self._callbacks_lock:
+            callbacks = list(self._callbacks)
+        for cb in callbacks:
             try:
                 cb(log_line)
             except Exception:
@@ -62,25 +83,31 @@ class CompanionLogger:
         return "\n".join(self.logs)
 
     def get_recent_logs(self, count=200):
-        return "\n".join(self.logs[-count:])
+        if count is None or count <= 0:
+            return ""
+        return "\n".join(list(self.logs)[-count:])
 
     def clear(self):
-        self.logs = []
-        # Signal the background worker thread to clear the log file asynchronously
+        self.logs.clear()
         self.log_queue.put("__CLEAR__")
-        
-        for cb in self._callbacks:
+
+        with self._callbacks_lock:
+            callbacks = list(self._callbacks)
+        for cb in callbacks:
             try:
                 cb("")
             except Exception:
                 pass
 
     def register_callback(self, cb):
-        if cb not in self._callbacks:
-            self._callbacks.append(cb)
+        with self._callbacks_lock:
+            if cb not in self._callbacks:
+                self._callbacks.append(cb)
 
     def unregister_callback(self, cb):
-        if cb in self._callbacks:
-            self._callbacks.remove(cb)
+        with self._callbacks_lock:
+            if cb in self._callbacks:
+                self._callbacks.remove(cb)
+
 
 companion_logger = CompanionLogger()
