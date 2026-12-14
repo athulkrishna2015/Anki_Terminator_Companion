@@ -1004,109 +1004,6 @@ def patch(dock_web_view_mod):
 })();
 """
 
-    # After a generation the answer grows at the BOTTOM of the container.
-    # Scrolling once at the end is not enough: Gemini lays the streamed text
-    # out progressively, so a single scroll lands mid-message, and the freeze
-    # snapshot then captures that mid/top position -- which the user reads as
-    # "jumped to top". Keep pinning to the bottom for a short window.
-    JS_KEEP_AT_BOTTOM = r"""
-(function() {
-    function scroll() {
-        var main = findMainScroller();
-        if (main) main.scrollTop = main.scrollHeight;
-        window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
-    }
-    scroll();
-    // A new call supersedes any pin left over from an earlier generation.
-    try { if (window.__ankiCompanionKeepBottom) window.__ankiCompanionKeepBottom.stop(); } catch (err) {}
-
-    function findMainScroller() {
-        // Main chat pane = scrollable element with the largest viewport
-        // (clientHeight), tie-broken by scroll range. Cheap range check first
-        // so getComputedStyle is only called for plausible candidates.
-        var best = null;
-        var bestH = -1;
-        var bestRange = -1;
-        var all = document.querySelectorAll('*');
-        for (var i = 0; i < all.length; i++) {
-            var e = all[i];
-            var range = e.scrollHeight - e.clientHeight;
-            if (!(range > 8)) continue;
-            var st = window.getComputedStyle(e);
-            if (!/(auto|scroll)/.test(st.overflowY)) continue;
-            if (e.clientHeight > bestH || (e.clientHeight === bestH && range > bestRange)) {
-                best = e;
-                bestH = e.clientHeight;
-                bestRange = range;
-            }
-        }
-        return best;
-    }
-
-    var main = findMainScroller() || document.body;
-    var stopped = false;
-    var scheduled = false;
-    var ro = null;
-    var mo = null;
-    var iv = null;
-    var timeout = null;
-
-    function scheduleScroll() {
-        if (stopped || scheduled) return;
-        scheduled = true;
-        var run = function() { scheduled = false; if (!stopped) scroll(); };
-        if (window.requestAnimationFrame) window.requestAnimationFrame(run);
-        else setTimeout(run, 50);
-    }
-
-    function stop() {
-        if (stopped) return;
-        stopped = true;
-        try { if (ro) ro.disconnect(); } catch (err) {}
-        try { if (mo) mo.disconnect(); } catch (err) {}
-        try { if (iv) clearInterval(iv); } catch (err) {}
-        try { if (timeout) clearTimeout(timeout); } catch (err) {}
-        try { window.removeEventListener('wheel', onUserScroll, true); } catch (err) {}
-        try { window.removeEventListener('touchmove', onUserScroll, true); } catch (err) {}
-        try { window.removeEventListener('keydown', onUserScroll, true); } catch (err) {}
-        try {
-            if (window.__ankiCompanionKeepBottom && window.__ankiCompanionKeepBottom.stop === stop) {
-                window.__ankiCompanionKeepBottom = null;
-            }
-        } catch (err) {}
-    }
-
-    // Never fight a deliberate attempt to read earlier content.
-    function onUserScroll(e) {
-        if (e.type === 'wheel' && e.deltaY < 0) stop();
-        else if (e.type === 'touchmove') stop();
-        else if (e.type === 'keydown' && (e.key === 'PageUp' || e.key === 'Home' || e.key === 'ArrowUp' || e.key === ' ')) stop();
-    }
-
-    window.__ankiCompanionKeepBottom = { stop: stop };
-    try { window.addEventListener('wheel', onUserScroll, true); } catch (err) {}
-    try { window.addEventListener('touchmove', onUserScroll, true); } catch (err) {}
-    try { window.addEventListener('keydown', onUserScroll, true); } catch (err) {}
-
-    // Content growth does not necessarily resize the fixed-height chat
-    // container, so a ResizeObserver alone can miss it. Observe DOM mutations
-    // as well, and poll as a final fallback.
-    try {
-        ro = new ResizeObserver(function() { scheduleScroll(); });
-        ro.observe(main);
-    } catch (err) {}
-    try {
-        if (window.MutationObserver && document.body) {
-            mo = new MutationObserver(function() { scheduleScroll(); });
-            mo.observe(document.body, { childList: true, subtree: true, characterData: true });
-        }
-    } catch (err) {}
-    iv = setInterval(function() { if (!stopped) scroll(); }, 500);
-    timeout = setTimeout(stop, 10000);
-    return true;
-})();
-"""
-
     JS_CAPTURE_SCROLL = r"""
 (function() {
     var s = {win: (window.pageYOffset || document.documentElement.scrollTop || 0), els: []};
@@ -1177,59 +1074,6 @@ def patch(dock_web_view_mod):
         }
     } catch (err) {}
 })"""
-
-    def keep_at_bottom(sidebar, delay=0):
-        def _do():
-            try:
-                page = _sidebar_page(sidebar)
-                if page is not None:
-                    page.runJavaScript(JS_KEEP_AT_BOTTOM)
-            except Exception as e:
-                companion_logger.log(f"[Lifecycle Patch] keep-at-bottom failed: {e}")
-        if delay:
-            QTimer.singleShot(delay, _do)
-        else:
-            _do()
-
-    def reload_preserving_scroll(sidebar, do_reload):
-        """Capture scroll, then reload, restoring that position afterwards.
-
-        Reuses the deep-restore machinery: the captured state is restored by
-        on_initial_load (with retries). A capture that never returns falls
-        back to no saved state (bottom) after 1500ms rather than losing the
-        reload entirely.
-        """
-        page = _sidebar_page(sidebar)
-        done = {"v": False}
-
-        def _cb(state):
-            if done["v"]:
-                return
-            done["v"] = True
-            try:
-                sidebar._deep_frozen_scroll = state if isinstance(state, str) and state else None
-                sidebar._deep_restore_pending = True
-                sidebar._scroll_bottom_after_load = False
-            except Exception:
-                pass
-            do_reload()
-
-        if page is None:
-            _cb(None)
-            return
-        try:
-            page.runJavaScript(JS_CAPTURE_SCROLL, _cb)
-        except Exception:
-            _cb(None)
-        QTimer.singleShot(1500, lambda: _cb(None))
-
-    def stop_keep_at_bottom(sidebar):
-        try:
-            page = _sidebar_page(sidebar)
-            if page is not None:
-                page.runJavaScript("if (window.__ankiCompanionKeepBottom) window.__ankiCompanionKeepBottom.stop();")
-        except Exception:
-            pass
 
     def scroll_to_bottom(sidebar, delay=0):
         def _do():
@@ -1667,33 +1511,55 @@ def patch(dock_web_view_mod):
             sidebar.is_responding = False
             stop_response_monitoring(sidebar)
             if reason == "stable":
-                # Respect where the user is reading. Only stay pinned to the
-                # bottom when they were already following the stream there
-                # (ratio ~1); otherwise restore their reading position
-                # (by ratio) after the streamed layout settles, then freeze.
-                ratio = getattr(sidebar, "_companion_last_scroll_ratio", None)
-                if ratio is not None and ratio < 0.98:
-                    payload = json.dumps({
+                # Do not touch scroll while the user is reading -- no bottom
+                # pinning, no "correction" of a position they chose. Only if
+                # the page was actually refreshed/reset to the very top
+                # after generation (current ratio ~0 while their last known
+                # reading position was well below the top) do we put them
+                # back where they were, by ratio.
+                captured_ratio = getattr(sidebar, "_companion_last_scroll_ratio", None)
+                captured_payload = None
+                if captured_ratio is not None and captured_ratio > 0.1:
+                    captured_payload = json.dumps({
                         "win": 0,
                         "els": [{
-                            "ratio": ratio,
+                            "ratio": captured_ratio,
                             "range": getattr(sidebar, "_companion_last_scroll_range", 0),
                             "ch": getattr(sidebar, "_companion_last_scroll_ch", 0),
                             "top": 0,
                             "i": 0,
                         }],
                     })
-                    restore_scroll(sidebar, payload, delay=300)
-                    restore_scroll(sidebar, payload, delay=1100)
-                    QTimer.singleShot(1700, lambda: freeze_sidebar(sidebar))
-                    companion_logger.log(f"[Lifecycle Patch] Preserved reading position after generation (ratio {ratio:.2f}); not forcing bottom.")
-                else:
-                    keep_at_bottom(sidebar)
-                    QTimer.singleShot(400, lambda: scroll_to_bottom(sidebar))
-                    QTimer.singleShot(1100, lambda: scroll_to_bottom(sidebar))
-                    QTimer.singleShot(1600, lambda: stop_keep_at_bottom(sidebar))
-                    QTimer.singleShot(1700, lambda: freeze_sidebar(sidebar))
-                    companion_logger.log("[Lifecycle Patch] Pinned scroll to bottom after generation (user was following stream).")
+
+                _RATIO_JS = "(function(){var best=null;var bh=-1;var els=document.querySelectorAll('*');for(var i=0;i<els.length;i++){var e=els[i];var r=e.scrollHeight-e.clientHeight;if(!(r>8))continue;var st=window.getComputedStyle(e);if(/(auto|scroll)/.test(st.overflowY)&&e.clientHeight>bh){bh=e.clientHeight;best=e;}}if(!best)return -1;var br=best.scrollHeight-best.clientHeight;return br>0?best.scrollTop/br:0;})();"
+
+                def _check_reset(attempt=0):
+                    if captured_payload is None:
+                        return
+                    page = _sidebar_page(sidebar)
+                    if page is None:
+                        return
+
+                    def _got(current):
+                        try:
+                            current_ratio = float(current)
+                        except Exception:
+                            current_ratio = None
+                        if current_ratio is not None and current_ratio < 0.02:
+                            restore_scroll(sidebar, captured_payload)
+                            companion_logger.log(f"[Lifecycle Patch] Page reset to top after generation; restored last reading position (ratio {captured_ratio:.2f}).")
+                        elif attempt < 1:
+                            QTimer.singleShot(700, lambda: _check_reset(attempt + 1))
+
+                    try:
+                        page.runJavaScript(_RATIO_JS, _got)
+                    except Exception:
+                        if attempt < 1:
+                            QTimer.singleShot(700, lambda: _check_reset(attempt + 1))
+
+                if captured_payload is not None:
+                    QTimer.singleShot(400, lambda: _check_reset(0))
+                QTimer.singleShot(1700, lambda: freeze_sidebar(sidebar))
             else:
                 companion_logger.log(f"[Lifecycle Patch] Response monitor ended ({reason}); unblocking freeze.")
                 freeze_sidebar(sidebar)
@@ -1728,9 +1594,15 @@ def patch(dock_web_view_mod):
                         except Exception:
                             val = 0
                     if ratio is not None and val > 0:
-                        sidebar._companion_last_scroll_ratio = ratio
-                        sidebar._companion_last_scroll_ch = client_h
-                        sidebar._companion_last_scroll_range = max(0, height - client_h)
+                        # Remember the last real reading position; a sudden
+                        # drop to ~0 is treated as a page reset, not as the
+                        # user choosing the top, so it must not overwrite
+                        # the position we would restore to.
+                        prev_ratio = getattr(sidebar, "_companion_last_scroll_ratio", None)
+                        if ratio >= 0.02 or prev_ratio is None or prev_ratio < 0.1:
+                            sidebar._companion_last_scroll_ratio = ratio
+                            sidebar._companion_last_scroll_ch = client_h
+                            sidebar._companion_last_scroll_range = max(0, height - client_h)
 
                     started = getattr(sidebar, "_companion_monitor_started_at", 0.0)
                     if started and time.monotonic() - started > 600:
