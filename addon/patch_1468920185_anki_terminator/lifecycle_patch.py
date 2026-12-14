@@ -1143,6 +1143,140 @@ def patch(dock_web_view_mod):
     } catch (err) {}
 })"""
 
+    # Send verification/rescue for v4 providers. The target's per-provider
+    # selectors go stale (e.g. Google AI Mode's obfuscated textarea class),
+    # leaving the prompt pasted nowhere / unsent. These fall back to generic
+    # composer/send detection and only act when the prompt demonstrably did
+    # not reach the conversation.
+    JS_VERIFY_SEND = r"""(function(payload) {
+    try {
+        var p = JSON.parse(payload);
+        function toList(raw) { return raw ? raw.split(',').map(function(s){return s.trim();}).filter(Boolean) : []; }
+        function vis(el) {
+            if (!el) return false;
+            var r = el.getBoundingClientRect();
+            var st = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+        }
+        function findInOrder(list) {
+            for (var i = 0; i < list.length; i++) {
+                var el = document.querySelector(list[i]);
+                if (el && vis(el)) return el;
+            }
+            return null;
+        }
+        function norm(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
+        var composer = findInOrder(toList(p.selectors));
+        if (!composer) composer = findInOrder(['[contenteditable="true"][role="textbox"]', '.ql-editor', 'div[contenteditable="true"]']);
+        if (!composer) {
+            var tas = Array.prototype.filter.call(document.querySelectorAll('textarea'), function(e) { return vis(e) && !e.disabled; });
+            if (tas.length) composer = tas[tas.length - 1];
+        }
+        var ctext = composer ? norm(composer.innerText || composer.value || '').slice(0, 500) : '';
+        var bodyText = norm(document.body ? document.body.innerText : '');
+        return JSON.stringify({
+            found: !!composer,
+            composer: ctext,
+            contains: p.start ? bodyText.indexOf(norm(p.start)) !== -1 : false
+        });
+    } catch (err) {
+        return JSON.stringify({found: false, composer: '', contains: false});
+    }
+})"""
+
+    JS_RESCUE_SEND = r"""(function(payload) {
+    try {
+        var p = JSON.parse(payload);
+        function toList(raw) { return raw ? raw.split(',').map(function(s){return s.trim();}).filter(Boolean) : []; }
+        function vis(el) {
+            if (!el) return false;
+            var r = el.getBoundingClientRect();
+            var st = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+        }
+        function findInOrder(list) {
+            for (var i = 0; i < list.length; i++) {
+                var el = document.querySelector(list[i]);
+                if (el && vis(el)) return el;
+            }
+            return null;
+        }
+        function findComposer() {
+            var c = findInOrder(toList(p.selectors));
+            if (c) return c;
+            c = findInOrder(['[contenteditable="true"][role="textbox"]', '.ql-editor', 'div[contenteditable="true"]']);
+            if (c) return c;
+            var tas = Array.prototype.filter.call(document.querySelectorAll('textarea'), function(e) { return vis(e) && !e.disabled; });
+            return tas.length ? tas[tas.length - 1] : null;
+        }
+        function findSend() {
+            var b = findInOrder(toList(p.buttons));
+            if (b) return b;
+            return findInOrder(['button[data-xid="input-plate-send-button"]', 'button[aria-label*="Send"]', 'button[type="submit"]', '.send-button.submit', 'button.send-button']);
+        }
+        var el = findComposer();
+        if (!el) return;
+        el.focus();
+        document.execCommand('selectAll');
+        document.execCommand('insertText', false, p.text);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        setTimeout(function() {
+            var btn = findSend();
+            if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') btn.click();
+        }, 400);
+    } catch (err) {}
+})"""
+
+    JS_CLICK_SEND = r"""(function(payload) {
+    try {
+        var p = JSON.parse(payload);
+        function toList(raw) { return raw ? raw.split(',').map(function(s){return s.trim();}).filter(Boolean) : []; }
+        function vis(el) {
+            if (!el) return false;
+            var r = el.getBoundingClientRect();
+            var st = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+        }
+        function findInOrder(list) {
+            for (var i = 0; i < list.length; i++) {
+                var el = document.querySelector(list[i]);
+                if (el && vis(el)) return el;
+            }
+            return null;
+        }
+        var btn = findInOrder(toList(p.buttons));
+        if (!btn) btn = findInOrder(['button[data-xid="input-plate-send-button"]', 'button[aria-label*="Send"]', 'button[type="submit"]', '.send-button.submit', 'button.send-button']);
+        if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') btn.click();
+    } catch (err) {}
+})"""
+
+    JS_FOCUS_COMPOSER = r"""(function(payload) {
+    try {
+        var p = JSON.parse(payload);
+        function toList(raw) { return raw ? raw.split(',').map(function(s){return s.trim();}).filter(Boolean) : []; }
+        function vis(el) {
+            if (!el) return false;
+            var r = el.getBoundingClientRect();
+            var st = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+        }
+        function findInOrder(list) {
+            for (var i = 0; i < list.length; i++) {
+                var el = document.querySelector(list[i]);
+                if (el && vis(el)) return el;
+            }
+            return null;
+        }
+        var composer = findInOrder(toList(p.selectors));
+        if (!composer) composer = findInOrder(['[contenteditable="true"][role="textbox"]', '.ql-editor', 'div[contenteditable="true"]']);
+        if (!composer) {
+            var tas = Array.prototype.filter.call(document.querySelectorAll('textarea'), function(e) { return vis(e) && !e.disabled; });
+            if (tas.length) composer = tas[tas.length - 1];
+        }
+        if (composer) composer.focus();
+    } catch (err) {}
+})"""
+
     def attach_card_media(sidebar, selector=None):
         cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
         if not cfg.get("enable_card_media", False):
@@ -1728,6 +1862,40 @@ def patch(dock_web_view_mod):
 
         def new_auto_click_v4(self, *args, **kwargs):
             selector = args[1] if len(args) > 1 else None
+            prompt_text = args[2] if len(args) > 2 else ""
+            button_selector = args[3] if len(args) > 3 else None
+
+            def _verify_and_rescue():
+                if not prompt_text:
+                    return
+                page = _sidebar_page(self)
+                if page is None:
+                    return
+                start_norm = " ".join(str(prompt_text).split())[:80]
+                payload = json.dumps({"selectors": selector or "", "buttons": button_selector or "", "start": start_norm})
+
+                def _got(result):
+                    try:
+                        data = json.loads(result) if isinstance(result, str) else {}
+                    except Exception:
+                        return
+                    if data.get("contains"):
+                        return
+                    composer_text = data.get("composer") or ""
+                    if data.get("found") and start_norm and start_norm in composer_text:
+                        companion_logger.log("[Lifecycle Patch] Prompt pasted but not sent; clicking send button.")
+                        page.runJavaScript(JS_CLICK_SEND + "(" + json.dumps(payload) + ");")
+                    elif data.get("found"):
+                        companion_logger.log("[Lifecycle Patch] Prompt paste lost (composer not focused/found by target selectors); rescuing with generic composer detection.")
+                        rescue_payload = json.dumps({"selectors": selector or "", "buttons": button_selector or "", "text": prompt_text})
+                        page.runJavaScript(JS_RESCUE_SEND + "(" + json.dumps(rescue_payload) + ");")
+                    else:
+                        companion_logger.log("[Lifecycle Patch] Could not locate AI composer to verify send.")
+
+                try:
+                    page.runJavaScript(JS_VERIFY_SEND + "(" + json.dumps(payload) + ");", _got)
+                except Exception as e:
+                    companion_logger.log(f"[Lifecycle Patch] Send verification failed: {e}")
 
             def run_send():
                 # v4 pastes via the clipboard and contains neither
@@ -1735,17 +1903,44 @@ def patch(dock_web_view_mod):
                 # never starts the response monitor for Gemini/Bing/etc.
                 # Without this, is_responding stays False: the snapshot is
                 # never hidden after a frozen auto-send, the page can be
-                # frozen mid-stream, and the generation-finish pin/freeze
+                # frozen mid-stream, and the generation-finish handling
                 # below never runs for the provider that needs it most.
+                was_frozen = hasattr(self, "snapshot_label") and self.snapshot_label.isVisible()
                 self.is_responding = True
+                try:
+                    self.webview.setFocus()
+                except Exception:
+                    pass
                 thaw_sidebar(self)
                 start_response_monitoring(self)
-                result = original_auto_click_v4(self, *args, **kwargs)
-                # Two attempts: the composer/file input may not exist yet at
-                # 350ms; the JS guard prevents double-attachment on retry.
-                QTimer.singleShot(350, lambda: attach_card_media(self, selector))
-                QTimer.singleShot(1200, lambda: attach_card_media(self, selector))
-                return result
+
+                def _invoke():
+                    # Pre-focus the real composer (generic fallbacks included)
+                    # so the target's clipboard paste lands in the right place
+                    # even when its provider selector is stale.
+                    try:
+                        _page = _sidebar_page(self)
+                        if _page is not None:
+                            _page.runJavaScript(JS_FOCUS_COMPOSER + "(" + json.dumps(json.dumps({"selectors": selector or ""})) + ");")
+                    except Exception:
+                        pass
+                    result = original_auto_click_v4(self, *args, **kwargs)
+                    # Two attempts: the composer/file input may not exist yet at
+                    # 350ms; the JS guard prevents double-attachment on retry.
+                    QTimer.singleShot(350, lambda: attach_card_media(self, selector))
+                    QTimer.singleShot(1200, lambda: attach_card_media(self, selector))
+                    # If the target's stale selectors missed the composer,
+                    # the paste/send above silently did nothing. Verify after
+                    # the target's own submit delay has passed and rescue.
+                    QTimer.singleShot(2500, _verify_and_rescue)
+                    return result
+
+                if was_frozen:
+                    # Give Chromium time to resume from Frozen before the
+                    # target's focus/paste timers start (mirrors v2 wrapper).
+                    QTimer.singleShot(400, _invoke)
+                    return None
+                return _invoke()
 
             if defer_send_until_restored(self, run_send):
                 return
