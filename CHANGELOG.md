@@ -2,7 +2,7 @@
 
 All notable changes to the Anki Terminator Companion addon will be documented in this file.
 
-### Unreleased
+### December 15, 2026 (v1.9.5)
 - **Full code-review fixes**:
   - **Gemini generation tracking actually starts now**: the response monitor only triggered on JS containing `execCommand`, which v4 providers (Gemini/Google AI Mode, Bing, Perplexity) never send — so generation-finish pinning/freeze was dead code there and frozen auto-sends left a stale snapshot. The v4 wrapper now starts monitoring like v2.
   - **Reading position preserved, not forced to bottom**: generation-finish no longer pins scroll anywhere — it only restores your last reading position (by ratio) if it detects the page actually reset to the top after generation. Reload (R) and same-AI refresh capture your position before reloading and restore it afterwards. Supersedes the v1.9.4 “scroll to bottom” behaviour.
