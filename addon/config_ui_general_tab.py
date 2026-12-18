@@ -148,12 +148,13 @@ class GeneralTab(QWidget):
         self.deep_freeze_sb.setSingleStep(60)
         self.deep_freeze_sb.setSuffix(" seconds")
         try:
-            self.deep_freeze_sb.setValue(int(self.config.get("deep_freeze_seconds", 600)))
+            self.deep_freeze_sb.setValue(int(self.config.get("deep_freeze_seconds", 0)))
         except (TypeError, ValueError):
-            self.deep_freeze_sb.setValue(600)
+            self.deep_freeze_sb.setValue(0)
         self.deep_freeze_sb.setToolTip(
             "After the sidebar has been frozen this long, unload the page entirely so Chromium "
-            "can release the renderer's memory. Thawing reloads the page. Set to 0 to disable."
+            "can release the renderer's memory. Thawing reloads the page. Set to 0 to disable. "
+            "Default 0 (off) because system-level OOM protections (oomd, memory caps) are now standard."
         )
         form_layout.addRow("Deep Idle Memory Free:", self.deep_freeze_sb)
         

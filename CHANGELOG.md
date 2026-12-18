@@ -3,6 +3,8 @@
 All notable changes to the Anki Terminator Companion addon will be documented in this file.
 
 ### December 15, 2026 (v1.9.5)
+- **Fixed crash on Reload (NameError)**: `reload_preserving_scroll` was accidentally removed during dead-code cleanup; restored with proper scroll capture/restore using the existing deep-restore machinery.
+- **Fixed random page refresh after inactivity**: the "Deep Idle Memory Free" feature (unload to `about:blank` after 600s idle, reload on return) was causing disruptive reloads. Now defaults to **0 (disabled)** since system-level OOM protections (`systemd-oomd`, `MemoryHigh`/`MemoryMax`, `zswap`) are in place. Remains configurable in **Tools → Add-ons → Anki Terminator Companion → Config → Deep Idle Memory Free**.
 - **Full code-review fixes**:
   - **Gemini generation tracking actually starts now**: the response monitor only triggered on JS containing `execCommand`, which v4 providers (Gemini/Google AI Mode, Bing, Perplexity) never send — so generation-finish pinning/freeze was dead code there and frozen auto-sends left a stale snapshot. The v4 wrapper now starts monitoring like v2.
   - **Reading position preserved, not forced to bottom**: generation-finish no longer pins scroll anywhere — it only restores your last reading position (by ratio) if it detects the page actually reset to the top after generation. Reload (R) and same-AI refresh capture your position before reloading and restore it afterwards. Supersedes the v1.9.4 “scroll to bottom” behaviour.

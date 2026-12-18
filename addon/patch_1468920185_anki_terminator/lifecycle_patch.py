@@ -1075,6 +1075,38 @@ def patch(dock_web_view_mod):
     } catch (err) {}
 })"""
 
+    def reload_preserving_scroll(sidebar, do_reload):
+        """Capture scroll, then reload, restoring that position afterwards.
+
+        Reuses the deep-restore machinery: the captured state is restored by
+        on_initial_load (with retries). A capture that never returns falls
+        back to no saved state (bottom) after 1500ms rather than losing the
+        reload entirely.
+        """
+        page = _sidebar_page(sidebar)
+        done = {"v": False}
+
+        def _cb(state):
+            if done["v"]:
+                return
+            done["v"] = True
+            try:
+                sidebar._deep_frozen_scroll = state if isinstance(state, str) and state else None
+                sidebar._deep_restore_pending = True
+                sidebar._scroll_bottom_after_load = False
+            except Exception:
+                pass
+            do_reload()
+
+        if page is None:
+            _cb(None)
+            return
+        try:
+            page.runJavaScript(JS_CAPTURE_SCROLL, _cb)
+        except Exception:
+            _cb(None)
+        QTimer.singleShot(1500, lambda: _cb(None))
+
     def scroll_to_bottom(sidebar, delay=0):
         def _do():
             try:
@@ -1377,9 +1409,9 @@ def patch(dock_web_view_mod):
     def _deep_freeze_seconds():
         try:
             cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
-            return max(0, int(cfg.get(DEEP_FREEZE_KEY, 600)))
+            return max(0, int(cfg.get(DEEP_FREEZE_KEY, 0)))
         except Exception:
-            return 600
+            return 0
 
     def _sidebar_page(sidebar):
         page = getattr(sidebar, "webpage", None)
