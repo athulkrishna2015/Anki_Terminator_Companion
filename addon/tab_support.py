@@ -147,7 +147,10 @@ class SupportTabMixin:
         return self.support_tab
 
     def load_supporter_state(self):
-        meta = mw.addonManager.addonMeta(ADDON_PACKAGE) or {}
+        try:
+            meta = mw.addonManager.addonMeta(ADDON_PACKAGE) or {}
+        except Exception:
+            meta = {}
         if not isinstance(meta, dict):
             meta = {}
         self.supporter_check.blockSignals(True)
@@ -155,8 +158,11 @@ class SupportTabMixin:
         self.supporter_check.blockSignals(False)
 
     def on_supporter_check_toggled(self, checked):
-        meta = mw.addonManager.addonMeta(ADDON_PACKAGE) or {}
-        if not isinstance(meta, dict):
-            meta = {}
-        meta["supporter_opt_out"] = bool(checked)
-        mw.addonManager.writeAddonMeta(ADDON_PACKAGE, meta)
+        try:
+            meta = mw.addonManager.addonMeta(ADDON_PACKAGE) or {}
+            if not isinstance(meta, dict):
+                meta = {}
+            meta["supporter_opt_out"] = bool(checked)
+            mw.addonManager.writeAddonMeta(ADDON_PACKAGE, meta)
+        except Exception:
+            pass

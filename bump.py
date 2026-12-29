@@ -28,7 +28,7 @@ def validate_version(version_string: str) -> str:
 
 
 def sync_version(version_string: str, addon_root: Path) -> None:
-    validate_version(version_string)
+    version_string = validate_version(version_string)
     if not addon_root.is_dir():
         raise FileNotFoundError(f"Addon directory not found: {addon_root}")
 
@@ -73,17 +73,12 @@ def increment_version(version_string: str, bump_part: str = "patch") -> str:
     part = normalize_bump_part(bump_part)
     if VERSION_RE.fullmatch(part):
         return validate_version(part)
-    parts = version_string.split(".")
-    try:
-        major = int(parts[0])
-        minor = int(parts[1])
-        patch = int(parts[2]) if len(parts) > 2 else None
-    except (ValueError, IndexError) as e:
-        raise ValueError(
-            f"Invalid version '{version_string}'. Expected major.minor[.patch]"
-        ) from e
+    validated = validate_version(version_string)
+    parts = validated.split(".")
+    major = int(parts[0])
+    minor = int(parts[1])
+    patch = int(parts[2]) if len(parts) > 2 else None
 
-    part = normalize_bump_part(bump_part)
     if part == "major":
         major += 1
         return f"{major}.0"

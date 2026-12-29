@@ -7,19 +7,37 @@ from datetime import datetime
 
 _MAX_LOG_LINES = 5000
 _MAX_LOG_BYTES = 5 * 1024 * 1024
+_MAX_QUEUE_ITEMS = 10000
 
 
 class CompanionLogger:
     def __init__(self):
         self.logs = deque(maxlen=_MAX_LOG_LINES)
+        self._logs_lock = threading.Lock()
         self._callbacks = []
         self._callbacks_lock = threading.Lock()
 
         self.log_file_path = os.path.join(os.path.dirname(__file__), "companion.log")
-        self.log_queue = queue.Queue()
+        self.log_queue = queue.Queue(maxsize=_MAX_QUEUE_ITEMS)
 
         self.log_thread = threading.Thread(target=self._log_worker, daemon=True)
         self.log_thread.start()
+
+    def _enqueue(self, item, priority=False):
+        try:
+            self.log_queue.put_nowait(item)
+        except queue.Full:
+            if not priority:
+                return
+            try:
+                self.log_queue.get_nowait()
+                self.log_queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                self.log_queue.put_nowait(item)
+            except queue.Full:
+                pass
 
     def _log_worker(self):
         # Truncate on startup, but never die if that fails (locked file,
@@ -61,7 +79,8 @@ class CompanionLogger:
     def log(self, message):
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         log_line = f"[{timestamp}] {message}"
-        self.logs.append(log_line)
+        with self._logs_lock:
+            self.logs.append(log_line)
         try:
             print(log_line)
         except Exception:
@@ -69,7 +88,7 @@ class CompanionLogger:
             # into the caller (many call sites are not in try blocks).
             pass
 
-        self.log_queue.put(log_line)
+        self._enqueue(log_line)
 
         with self._callbacks_lock:
             callbacks = list(self._callbacks)
@@ -80,16 +99,21 @@ class CompanionLogger:
                 pass
 
     def get_logs(self):
-        return "\n".join(self.logs)
+        with self._logs_lock:
+            snapshot = list(self.logs)
+        return "\n".join(snapshot)
 
     def get_recent_logs(self, count=200):
         if count is None or count <= 0:
             return ""
-        return "\n".join(list(self.logs)[-count:])
+        with self._logs_lock:
+            snapshot = list(self.logs)[-count:]
+        return "\n".join(snapshot)
 
     def clear(self):
-        self.logs.clear()
-        self.log_queue.put("__CLEAR__")
+        with self._logs_lock:
+            self.logs.clear()
+        self._enqueue("__CLEAR__", priority=True)
 
         with self._callbacks_lock:
             callbacks = list(self._callbacks)

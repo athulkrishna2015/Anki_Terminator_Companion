@@ -3,9 +3,12 @@ from aqt.qt import *
 from ..logger import companion_logger
 
 def inject_gemini_performance_css(page: QWebEnginePage):
+    if page is None:
+        return
     performance_js = """
 (function() {
-    if (!document.head) return;
+    const root = document.head || document.documentElement;
+    if (!root) return;
     if (document.getElementById('anki-performance-optimizer')) return;
     const style = document.createElement('style');
     style.id = 'anki-performance-optimizer';
@@ -18,7 +21,7 @@ def inject_gemini_performance_css(page: QWebEnginePage):
             backdrop-filter: none !important;
         }
     `;
-    document.head.appendChild(style);
+    root.appendChild(style);
 })();
 """
     page.runJavaScript(performance_js)
@@ -45,7 +48,9 @@ def patch(dock_web_view_mod):
         # Google_AI_mode, which the previous literal check missed entirely.
         addon_config = mw.addonManager.getConfig(target_addon_id)
         if addon_config and addon_config.get("now_AI_type") in ("Google_Bard", "Google_AI_mode"):
-            inject_gemini_performance_css(self.webpage)
+            page = getattr(self, "webpage", None)
+            if page is not None:
+                inject_gemini_performance_css(page)
 
     dock_web_view_mod.ResizableWebView.inject_javascript = patched_inject
     dock_web_view_mod._companion_css_patched = True

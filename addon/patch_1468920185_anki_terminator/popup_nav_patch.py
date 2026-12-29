@@ -1,7 +1,56 @@
+import ipaddress
+import re
 import urllib.parse
 from aqt import mw
 from aqt.qt import *
 from ..logger import companion_logger
+
+_EXPLICIT_SCHEME_RE = re.compile(r"^(?:https?|about|file|chrome|data|ftp|mailto):", re.IGNORECASE)
+_LOCALHOST_RE = re.compile(r"^localhost(?::\d+)?(?:/.*)?$", re.IGNORECASE)
+_DOMAIN_HOST_RE = re.compile(r"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}(?::\d+)?$")
+
+_SEARCH_PRESETS = {
+    "Google": "https://www.google.com/search?q=",
+    "DuckDuckGo": "https://duckduckgo.com/?q=",
+    "Bing": "https://www.bing.com/search?q=",
+}
+
+
+def resolve_address_bar_url(text, cfg=None):
+    """Resolve address bar input into a navigable URL or search URL."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if _EXPLICIT_SCHEME_RE.match(raw):
+        return raw
+    if " " not in raw:
+        if _LOCALHOST_RE.match(raw):
+            return "http://" + raw
+        host_port = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if host_port and not host_port.startswith("."):
+            host_only = host_port
+            if host_only.startswith("[") and "]" in host_only:
+                host_only = host_only[1:host_only.index("]")]
+            elif ":" in host_only:
+                host_only = host_only.rsplit(":", 1)[0]
+            try:
+                ipaddress.ip_address(host_only)
+                return "http://" + raw
+            except ValueError:
+                pass
+            if _DOMAIN_HOST_RE.match(host_port):
+                return "https://" + raw
+
+    if cfg is None:
+        cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
+    engine = cfg.get("search_engine")
+    custom_url = _SEARCH_PRESETS.get(engine)
+    if not custom_url:
+        custom_url = (cfg.get("custom_search_url") or "").strip() or _SEARCH_PRESETS["Google"]
+    encoded = urllib.parse.quote(raw, safe="")
+    if "%s" in custom_url:
+        return custom_url.replace("%s", encoded)
+    return custom_url + encoded
 
 
 def patch(dock_web_view_mod):
@@ -65,10 +114,15 @@ def patch(dock_web_view_mod):
                 "QPushButton { margin: 1px; padding: 1px; font-weight: bold; "
                 "color: #2196F3; }"
             )
-            for btn in [btn_back, btn_forward, btn_reload, btn_home]:
+            for btn, tip in [
+                (btn_back, "Back"),
+                (btn_forward, "Forward"),
+                (btn_reload, "Reload"),
+                (btn_home, "Home"),
+            ]:
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setStyleSheet(nav_style)
-                btn.setToolTip("Browser Navigation")
+                btn.setToolTip(tip)
 
             nav_layout.addWidget(btn_back)
             nav_layout.addWidget(btn_forward)
@@ -101,19 +155,9 @@ def patch(dock_web_view_mod):
             layout.insertWidget(0, nav_widget)
 
             def navigate_address(text):
-                if not text.strip():
+                url_str = resolve_address_bar_url(text)
+                if not url_str:
                     return
-                if "." in text and " " not in text:
-                    url_str = text if text.startswith(("http://", "https://")) else "https://" + text
-                else:
-                    cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
-                    presets = {
-                        "Google": "https://www.google.com/search?q=",
-                        "DuckDuckGo": "https://duckduckgo.com/?q=",
-                        "Bing": "https://www.bing.com/search?q=",
-                    }
-                    custom_url = presets.get(cfg.get("search_engine"), cfg.get("custom_search_url", "https://www.google.com/search?q="))
-                    url_str = custom_url + urllib.parse.quote(text)
                 web_view.load(QUrl(url_str))
 
             btn_back.clicked.connect(web_view.back)
@@ -133,7 +177,13 @@ def patch(dock_web_view_mod):
 
             address_bar.returnPressed.connect(on_return_pressed)
 
-            conn = web_view.urlChanged.connect(lambda u: address_bar.setText(u.toString()))
+            def _on_url_changed(u):
+                try:
+                    address_bar.setText(u.toString())
+                except RuntimeError:
+                    pass
+
+            conn = web_view.urlChanged.connect(_on_url_changed)
             try:
                 dialog._companion_popup_conn = (web_view, conn)
             except Exception:

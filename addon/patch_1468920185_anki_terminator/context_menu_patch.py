@@ -8,6 +8,30 @@ from ..logger import companion_logger
 # background-thread writer instead of touching mw.addonManager off-thread.
 _HINTS_PRESERVATION_ENABLED = True
 
+_MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024
+
+_MIME_TO_EXT = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+    "image/avif": ".avif",
+    "image/bmp": ".bmp",
+    "image/x-icon": ".ico",
+    "image/vnd.microsoft.icon": ".ico",
+    "image/tiff": ".tif",
+}
+
+
+def _ext_for_mime(mime):
+    import mimetypes as _mimetypes
+    norm = (mime or "").split(";", 1)[0].strip().lower()
+    if norm in _MIME_TO_EXT:
+        return _MIME_TO_EXT[norm]
+    return _mimetypes.guess_extension(norm) or ".png"
+
 
 def _fallback_plain_to_html(text):
     """Escape plain selected text for insertion as field HTML."""
@@ -30,35 +54,37 @@ def _format_selected_for_field(selected):
     return "".join(out)
 
 
-def _is_ascii_word_char(ch):
-    return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
+def _is_boundary_word_char(ch):
+    """Return True for word characters in spaced scripts (Latin/Cyrillic/Greek/digits),
+    excluding Unicode category Lo (CJK/Thai/etc. spaceless scripts)."""
+    return bool(ch) and (ch == "_" or (ch.isalnum() and _unicodedata.category(ch) != "Lo"))
 
 
 def _replace_standalone_text(text, ans, replacement):
     """Replace ans in text only where it stands alone.
 
-    The ASCII word-boundary test only applies when the neighbouring
-    characters are ASCII word characters; for CJK/other spaceless scripts
-    (Unicode category Lo) a substring match is treated as standalone,
-    otherwise answers in such text would never be censored. All-caps
-    answers are matched case-sensitively so e.g. "US" cannot censor "us".
-    Internal whitespace in the answer matches any whitespace run.
+    Word-boundary checks apply to spaced scripts (including accented Latin,
+    Cyrillic, Greek, etc.), while spaceless scripts (Unicode category Lo,
+    such as CJK) allow substring matches so answers in those scripts can
+    still be censored. All-caps answers are matched case-sensitively so
+    e.g. "US" cannot censor "us". Internal whitespace matches any run.
     """
     if not ans:
         return text
-    tokens = [tok for tok in _re.split(r"\s+", ans.strip()) if tok]
+    ans_stripped = ans.strip()
+    tokens = [tok for tok in _re.split(r"\s+", ans_stripped) if tok]
     if not tokens:
         return text
     pattern_src = r"\s+".join(_re.escape(tok) for tok in tokens)
-    flags = 0 if (len(ans) > 1 and ans.isupper()) else _re.IGNORECASE
+    flags = 0 if (len(ans_stripped) > 1 and ans_stripped.isupper()) else _re.IGNORECASE
     pattern = _re.compile(pattern_src, flags)
     result = []
     last_idx = 0
     for match in pattern.finditer(text):
         start, end = match.span()
-        if start > 0 and _is_ascii_word_char(text[start - 1]) and _is_ascii_word_char(text[start]):
+        if start > 0 and _is_boundary_word_char(text[start - 1]) and _is_boundary_word_char(text[start]):
             result.append(text[last_idx:end])
-        elif end < len(text) and _is_ascii_word_char(text[end]) and _is_ascii_word_char(text[end - 1]):
+        elif end < len(text) and _is_boundary_word_char(text[end]) and _is_boundary_word_char(text[end - 1]):
             result.append(text[last_idx:end])
         else:
             result.append(text[last_idx:start])
@@ -125,7 +151,9 @@ def _localize_data_and_blob_images(selected_html):
         from aqt import mw
         import base64 as _b64
         import hashlib as _hashlib
-        import mimetypes as _mimetypes
+        import urllib.parse as _urlparse
+        if getattr(mw, "col", None) is None:
+            return selected_html
     except Exception:
         return selected_html
 
@@ -137,16 +165,26 @@ def _localize_data_and_blob_images(selected_html):
         if count >= 10:
             break
         src = match.group(3)
+        src_lower = src.strip().lower()
         new_src = None
         try:
-            if src.startswith("data:"):
-                header, _, payload = src.partition(",")
-                mime = header[5:].split(";")[0] or "image/png"
-                data = _b64.b64decode(payload, validate=False)
-                ext = _mimetypes.guess_extension(mime) or ".png"
+            if src_lower.startswith("data:"):
+                header, sep, payload = src.strip().partition(",")
+                if not sep:
+                    continue
+                header_parts = [p.strip() for p in header[5:].split(";")]
+                mime = header_parts[0].lower() if header_parts and header_parts[0] else "image/png"
+                is_b64 = any(p.lower() == "base64" for p in header_parts[1:])
+                if is_b64:
+                    data = _b64.b64decode(payload, validate=False)
+                else:
+                    data = _urlparse.unquote_to_bytes(payload)
+                if not data or len(data) > _MAX_REMOTE_IMAGE_BYTES:
+                    continue
+                ext = _ext_for_mime(mime)
                 fname = "pasted-" + _hashlib.sha256(data).hexdigest()[:12] + ext
                 new_src = mw.col.media.write_data(fname, data)
-            elif src.startswith("blob:"):
+            elif src_lower.startswith("blob:"):
                 companion_logger.log("[Context Menu] Dropping blob: image (cannot be imported from Python).")
                 new_src = ""
         except Exception as e:
@@ -167,10 +205,16 @@ _IMAGE_FETCH_POOL = None
 
 def _fetch_remote_image(url):
     import urllib.request as _urlrequest
-    req = _urlrequest.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    clean_url = _html.unescape(url)
+    req = _urlrequest.Request(clean_url, headers={"User-Agent": "Mozilla/5.0"})
     with _urlrequest.urlopen(req, timeout=4) as resp:
-        mime = resp.headers.get_content_type() or "image/png"
-        return mime, resp.read(25 * 1024 * 1024)
+        mime = (resp.headers.get_content_type() or "image/png").lower()
+        if not (mime.startswith("image/") or mime == "application/octet-stream"):
+            raise ValueError(f"Non-image content type: {mime}")
+        data = resp.read(_MAX_REMOTE_IMAGE_BYTES + 1)
+        if len(data) > _MAX_REMOTE_IMAGE_BYTES:
+            raise ValueError("Remote image exceeds 25 MB limit")
+        return mime, data
 
 
 def _localize_selected_images_async(selected_html, done):
@@ -209,10 +253,13 @@ def _localize_selected_images_async(selected_html, done):
     deadline = _time.monotonic() + 10
 
     def _finish():
+        nonlocal html2
         try:
             from aqt import mw
             import hashlib as _hashlib
-            import mimetypes as _mimetypes
+            if getattr(mw, "col", None) is None:
+                done(html2)
+                return
             replacements = {}
             for url, fut in futures.items():
                 if not fut.done() or fut.cancelled():
@@ -224,7 +271,7 @@ def _localize_selected_images_async(selected_html, done):
                     continue
                 if not data:
                     continue
-                ext = _mimetypes.guess_extension(mime) or ".png"
+                ext = _ext_for_mime(mime)
                 fname = "pasted-" + _hashlib.sha256(data).hexdigest()[:12] + ext
                 try:
                     replacements[url] = mw.col.media.write_data(fname, data)
@@ -294,10 +341,11 @@ JS_HTML_EXTRACTOR = r"""
         }
 
         // Helper to sanitize text-mode latex accents like \^ to math-mode \hat
+        // without corrupting LaTeX linebreaks followed by superscripts (\\^x).
         function sanitizeLatex(s) {
             if (!s) return s;
-            s = s.replace(/\\\^\{/g, '\\hat{');
-            s = s.replace(/\\\^([a-zA-Z0-9])/g, '\\hat{$1}');
+            s = s.replace(/(^|[^\\])\\\^\{/g, '$1\\hat{');
+            s = s.replace(/(^|[^\\])\\\^([a-zA-Z0-9])/g, '$1\\hat{$2}');
             return s;
         }
 
@@ -604,8 +652,13 @@ JS_HTML_EXTRACTOR = r"""
                                 node.removeAttribute(attr.name);
                             }
                         } else if (tagName === "IMG" && attrName === "src") {
-                            if (/^\s*blob:/i.test(attr.value || "")) {
-                                node.removeAttribute(attr.name);
+                            var srcVal = (attr.value || "").trim();
+                            var srcScheme = srcVal.match(/^([a-z][a-z0-9+.-]*):/i);
+                            if (srcScheme) {
+                                var isSafeImg = /^(https?)$/i.test(srcScheme[1]) || /^data:image\//i.test(srcVal);
+                                if (!isSafeImg) {
+                                    node.removeAttribute(attr.name);
+                                }
                             }
                         } else if (tagName === "IMG" && (attrName === "alt" || attrName === "width" || attrName === "height")) {
                             // keep
@@ -644,14 +697,15 @@ def sanitize_latex_in_text(text: str) -> str:
     """Convert text-mode \\^ to \\hat only inside math spans.
 
     Applying this to the whole HTML string would corrupt prose/code/URLs
-    that legitimately contain a backslash-circumflex.
+    that legitimately contain a backslash-circumflex. Negative lookbehind
+    preserves LaTeX line breaks followed by superscripts (\\\\^x).
     """
     if not isinstance(text, str):
         return text
 
     def _fix(inner):
-        inner = _re.sub(r'\\\^\{', r'\\hat{', inner)
-        return _re.sub(r'\\\^([a-zA-Z0-9])', r'\\hat{\1}', inner)
+        inner = _re.sub(r'(?<!\\)\\\^\{', r'\\hat{', inner)
+        return _re.sub(r'(?<!\\)\\\^([a-zA-Z0-9])', r'\\hat{\1}', inner)
 
     def _repl(match):
         whole = match.group(0)
@@ -735,11 +789,20 @@ def on_add_to_new_card(webview):
                 companion_logger.log("[Context Menu] Add to new card: no note available in AddCards.")
                 return
 
-            # Never append to (or overwrite) a draft the user already typed.
-            def _has_content(value):
-                return bool(_re.sub(r"<[^>]+>", "", value or "").strip())
+            keys = list(note.keys())
+            if not keys:
+                companion_logger.log("[Context Menu] Add to new card: note has no fields.")
+                return
 
-            if any(_has_content(note[field_name]) for field_name in note.keys()):
+            # Never append to (or overwrite) a draft the user already typed
+            # (including media-only drafts like <img> or [sound:...]).
+            def _has_content(value):
+                val = value or ""
+                if _re.sub(r"<[^>]+>", "", val).strip():
+                    return True
+                return bool(_re.search(r"<(?:img|audio|video|object|embed)\b|\[sound:", val, _re.IGNORECASE))
+
+            if any(_has_content(note[field_name]) for field_name in keys):
                 companion_logger.log("[Context Menu] Add to new card: AddCards already has unsaved content; leaving it untouched.")
                 try:
                     from aqt.utils import tooltip
@@ -762,7 +825,7 @@ def on_add_to_new_card(webview):
                         except Exception:
                             pass
 
-            first_field = note.keys()[0]
+            first_field = keys[0]
             note[first_field] = selected_html
             try:
                 if hasattr(editor, "loadNoteKeepingFocus"):
@@ -856,7 +919,8 @@ def patch(add_fields_mod, dock_web_view_mod=None):
         # Honour the target's own simple/rich paste-mode choice instead of
         # always forcing rich extraction when hints preservation is on.
         try:
-            target_cfg = mw.addonManager.getConfig(add_fields_mod.__name__) or {}
+            target_pkg = add_fields_mod.__name__.split(".")[0]
+            target_cfg = mw.addonManager.getConfig(target_pkg) or {}
         except Exception:
             target_cfg = {}
         if target_cfg.get("is_simple_paste_mode", True):
@@ -889,7 +953,7 @@ def patch(add_fields_mod, dock_web_view_mod=None):
         if not _HINTS_PRESERVATION_ENABLED:
             return original_add_text_to_card(note, field, selected, col)
 
-        original_field_val = note[field]
+        original_field_val = note[field] or ""
         base_text, hints_blocks = _extract_ai_hints_blocks(original_field_val)
         hints_block = "".join(hints_blocks)
 
@@ -950,7 +1014,7 @@ def patch(add_fields_mod, dock_web_view_mod=None):
 
                 processed_text = _re.sub(
                     r'\{\{c\d+::(.*?)(?:::(.*?))?\}\}',
-                    raw_cloze_replacer, processed_text, flags=_re.DOTALL,
+                    raw_cloze_replacer, processed_text, flags=_re.IGNORECASE | _re.DOTALL,
                 )
 
                 # Censor every cloze answer present in the relevant note, not

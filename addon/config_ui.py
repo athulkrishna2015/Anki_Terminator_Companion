@@ -63,7 +63,7 @@ class CompanionConfigDialog(QDialog, SupportTabMixin):
         # Sync to Anki Terminator config
         send_multiple = settings.get("send_multiple_fields", False)
         try:
-            installed_addons = mw.addonManager.allAddons()
+            installed_addons = mw.addonManager.allAddons() or []
         except Exception:
             installed_addons = []
         for target_id in ["1468920185", "1448033349"]:
@@ -84,6 +84,12 @@ class CompanionConfigDialog(QDialog, SupportTabMixin):
     def closeEvent(self, event):
         try:
             self.logs_tab.disconnect_logger()
+        except Exception:
+            pass
+        try:
+            webview = getattr(self, "support_webview", None)
+            if webview is not None and hasattr(webview, "cleanup"):
+                webview.cleanup()
         except Exception:
             pass
         for attr in ("_companion_config_dialog", "_companion_support_dialog"):

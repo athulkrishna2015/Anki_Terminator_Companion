@@ -55,13 +55,14 @@ def is_ignored(path: Path, root_dir: Path, patterns: list[str], is_dir: bool = F
         negated = raw.startswith("!")
         pat = raw[1:] if negated else raw
         dir_only = pat.endswith("/")
+        anchored = pat.startswith("/") or ("/" in pat.rstrip("/"))
         pat = pat.strip("/")
         if not pat:
             continue
         pat_segs = pat.split("/")
         matched = False
-        if "/" in pat:
-            # Anchored path: match the full path or any ancestor directory.
+        if anchored:
+            # Anchored path: match the full path or any ancestor directory from root.
             for i in range(1, len(parts) + 1):
                 if _segments_match(parts[:i], pat_segs):
                     if dir_only and not is_dir and i == len(parts):
@@ -125,7 +126,6 @@ def create_ankiaddon(explicit_version: str | None = None) -> int:
         return 1
 
     zip_name, final_name = artifact_names(ADDON_NAME, build_version)
-    zip_path = root_dir / zip_name
     final_path = root_dir / final_name
     gitignore_patterns = load_gitignore_patterns(root_dir)
 
@@ -139,13 +139,13 @@ def create_ankiaddon(explicit_version: str | None = None) -> int:
         with zipfile.ZipFile(tmp_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
             for root, dirs, files in os.walk(addon_path):
                 pruned_dirs = []
-                for d in dirs:
+                for d in sorted(dirs):
                     dir_path = Path(root) / d
                     if not is_ignored(dir_path, root_dir, gitignore_patterns, is_dir=True):
                         pruned_dirs.append(d)
                 dirs[:] = pruned_dirs
 
-                for file in files:
+                for file in sorted(files):
                     file_path = Path(root) / file
                     if is_ignored(file_path, root_dir, gitignore_patterns):
                         continue

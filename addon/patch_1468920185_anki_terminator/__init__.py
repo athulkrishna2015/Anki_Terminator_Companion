@@ -1,9 +1,58 @@
 # addon/patch_1468920185_anki_terminator/__init__.py
 import importlib
+import os
 from ..logger import companion_logger
 
 _AI_HINTS_CFG_CACHE = {"value": None}
 _AI_HINTS_REFRESH_REGISTERED = False
+_CONFIG_UPDATED_CALLBACKS = []
+_CONFIG_UPDATED_HOOKED = False
+
+
+def _cfg_bool(value, default=True):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("false", "0", "no", "off", ""):
+            return False
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+    return bool(value)
+
+
+def register_config_updated_callback(callback):
+    """Fan-out wrapper around mw.addonManager.setConfigUpdatedAction.
+
+    Anki stores only a single callback per add-on package, so multiple
+    companion patch modules calling setConfigUpdatedAction directly would
+    overwrite each other. Registering here ensures every subscriber runs.
+    """
+    global _CONFIG_UPDATED_HOOKED
+    if callback not in _CONFIG_UPDATED_CALLBACKS:
+        _CONFIG_UPDATED_CALLBACKS.append(callback)
+    if _CONFIG_UPDATED_HOOKED:
+        return
+    try:
+        from aqt import mw
+        if hasattr(mw.addonManager, "setConfigUpdatedAction"):
+            pkg = __name__.split(".")[0]
+
+            def _dispatch(*args, **kwargs):
+                for cb in list(_CONFIG_UPDATED_CALLBACKS):
+                    try:
+                        cb(*args, **kwargs)
+                    except Exception as e:
+                        companion_logger.log(f"[Terminator Companion] Config update callback error: {e}")
+
+            mw.addonManager.setConfigUpdatedAction(pkg, _dispatch)
+            _CONFIG_UPDATED_HOOKED = True
+    except Exception:
+        pass
 
 
 def _ai_hints_optimization_enabled():
@@ -11,7 +60,7 @@ def _ai_hints_optimization_enabled():
         try:
             from aqt import mw
             cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
-            _AI_HINTS_CFG_CACHE["value"] = bool(cfg.get("enable_ai_hints_optimization", True))
+            _AI_HINTS_CFG_CACHE["value"] = _cfg_bool(cfg.get("enable_ai_hints_optimization", True), True)
         except Exception:
             _AI_HINTS_CFG_CACHE["value"] = True
     return _AI_HINTS_CFG_CACHE["value"]
@@ -22,14 +71,11 @@ def _register_ai_hints_config_refresh():
     if _AI_HINTS_REFRESH_REGISTERED:
         return
     _AI_HINTS_REFRESH_REGISTERED = True
-    try:
-        from aqt import mw
-        if hasattr(mw.addonManager, "setConfigUpdatedAction"):
-            def _refresh(*_args):
-                _AI_HINTS_CFG_CACHE["value"] = None
-            mw.addonManager.setConfigUpdatedAction(__name__.split(".")[0], _refresh)
-    except Exception:
-        pass
+
+    def _refresh(*_args, **_kwargs):
+        _AI_HINTS_CFG_CACHE["value"] = None
+
+    register_config_updated_callback(_refresh)
 
 
 def apply_ai_hints_patch():
@@ -87,7 +133,11 @@ def apply_patches():
     _original_open = _builtins.open
 
     def _custom_open(file, *args, **kwargs):
-        if isinstance(file, str) and "easylist.txt" in file:
+        try:
+            path_str = os.fspath(file) if isinstance(file, (str, os.PathLike)) else None
+        except Exception:
+            path_str = None
+        if isinstance(path_str, str) and os.path.basename(path_str).lower() == "easylist.txt":
             return _io.StringIO("")
         return _original_open(file, *args, **kwargs)
 
@@ -207,4 +257,3 @@ def apply_patches():
 
 # Apply immediately on module import
 apply_patches()
-

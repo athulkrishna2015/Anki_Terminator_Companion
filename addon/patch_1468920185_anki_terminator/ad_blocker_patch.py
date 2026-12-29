@@ -1,9 +1,28 @@
-import fnmatch
+import ipaddress
+import re
 import threading
 from urllib.parse import urlparse
 from aqt import mw
 from aqt.qt import *
 from ..logger import companion_logger
+from . import _cfg_bool, register_config_updated_callback
+
+_COSMETIC_ONLY_OPTIONS = frozenset({
+    "generichide",
+    "elemhide",
+    "specifichide",
+    "ghide",
+    "ehide",
+    "shide",
+})
+
+
+def _is_ip_literal(hostname):
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
 
 
 def get_url_domains(url):
@@ -13,6 +32,8 @@ def get_url_domains(url):
         if not hostname:
             return []
         hostname = hostname.lower().rstrip(".")
+        if _is_ip_literal(hostname):
+            return [hostname]
         parts = hostname.split(".")
         return [".".join(parts[i:]) for i in range(len(parts))]
     except Exception:
@@ -30,7 +51,8 @@ def _normalize_rule(raw):
     """Normalize an EasyList host/path rule or an extra-list entry.
 
     Hosts are lowercased (request hosts are), IPv6 brackets are stripped to
-    match urlparse().hostname, and full-URL extras become host[/path].
+    match urlparse().hostname, full-URL extras preserve query strings, and
+    empty-path trailing slashes collapse to pure host rules.
     """
     raw = (raw or "").strip()
     if not raw:
@@ -38,19 +60,32 @@ def _normalize_rule(raw):
     if raw.startswith(("http://", "https://")):
         parsed = urlparse(raw)
         host = _norm_host(parsed.hostname or "")
+        if not host:
+            return ""
         path = (parsed.path or "").lstrip("/")
+        if parsed.query:
+            path = f"{path}?{parsed.query}" if path else f"?{parsed.query}"
         return host + ("/" + path if path else "")
     if "/" in raw:
         host, rest = raw.split("/", 1)
-        return _norm_host(host) + "/" + rest
+        norm_host = _norm_host(host)
+        if not rest:
+            return norm_host
+        return norm_host + "/" + rest
     return _norm_host(raw)
+
+
+def _wildcard_regex(pattern, anchor_end=True):
+    """Compile an EasyList `*`-only wildcard pattern safely (escaping `?`, `[`, etc.)."""
+    body = ".*".join(re.escape(part) for part in pattern.split("*"))
+    return re.compile("^" + body + ("$" if anchor_end else ""))
 
 
 def _classify(rule, pure, path_rules, wildcard_rules):
     if not rule:
         return
     if "*" in rule and "/" not in rule:
-        wildcard_rules.append(rule)
+        wildcard_rules.append(_wildcard_regex(rule, anchor_end=True))
     elif "/" in rule:
         path_rules.append(rule)
     else:
@@ -66,14 +101,15 @@ def _path_rule_matches(rule, parsed, suffixes):
         req_path += "?" + parsed.query
     if host_pat:
         if "*" in host_pat:
-            if not any(fnmatch.fnmatchcase(suf, host_pat) for suf in suffixes):
+            host_re = _wildcard_regex(host_pat, anchor_end=True)
+            if not any(host_re.match(suf) for suf in suffixes):
                 return False
         elif host_pat not in suffixes:
             return False
     wanted = "/" + path_pat
     if "*" in wanted:
-        return fnmatch.fnmatchcase(req_path, wanted) or fnmatch.fnmatchcase(req_path, wanted + "*")
-    return req_path.startswith(wanted) or ("/" + path_pat) in req_path
+        return bool(_wildcard_regex(wanted, anchor_end=False).match(req_path))
+    return req_path.startswith(wanted)
 
 
 def match_rules(url, pure_domains_set, path_rules_list, wildcard_rules=None):
@@ -82,11 +118,9 @@ def match_rules(url, pure_domains_set, path_rules_list, wildcard_rules=None):
         if dom in (pure_domains_set or ()):
             return True
     if wildcard_rules:
-        hostname = suffixes[0] if suffixes else ""
         for pat in wildcard_rules:
-            if hostname and fnmatch.fnmatchcase(hostname, pat):
-                return True
-            if any(fnmatch.fnmatchcase(suf, pat) for suf in suffixes):
+            pat_re = pat if hasattr(pat, "match") else _wildcard_regex(str(pat), anchor_end=True)
+            if any(pat_re.match(suf) for suf in suffixes):
                 return True
     if path_rules_list:
         try:
@@ -97,6 +131,17 @@ def match_rules(url, pure_domains_set, path_rules_list, wildcard_rules=None):
             if _path_rule_matches(rule, parsed, suffixes):
                 return True
     return False
+
+
+def _is_cosmetic_only_exception(line):
+    """Return True if an `@@||...$opts` exception only disables cosmetic filtering."""
+    if "$" not in line:
+        return False
+    opts_part = line.split("$", 1)[1].strip().lower()
+    if not opts_part:
+        return False
+    opts = [o.strip() for o in opts_part.split(",") if o.strip()]
+    return any(o in _COSMETIC_ONLY_OPTIONS for o in opts)
 
 
 def patch(ad_blocker_mod):
@@ -115,18 +160,15 @@ def patch(ad_blocker_mod):
         if _enabled_cache["value"] is None:
             try:
                 cfg = mw.addonManager.getConfig(__name__.split(".")[0]) or {}
-                _enabled_cache["value"] = bool(cfg.get("enable_adblocker_optimization", True))
+                _enabled_cache["value"] = _cfg_bool(cfg.get("enable_adblocker_optimization", True), True)
             except Exception:
                 _enabled_cache["value"] = True
         return _enabled_cache["value"]
 
-    try:
-        if hasattr(mw.addonManager, "setConfigUpdatedAction"):
-            def _refresh(*_args):
-                _enabled_cache["value"] = None
-            mw.addonManager.setConfigUpdatedAction(__name__.split(".")[0], _refresh)
-    except Exception:
-        pass
+    def _refresh(*_args, **_kwargs):
+        _enabled_cache["value"] = None
+
+    register_config_updated_callback(_refresh)
 
     # 1. Redefine load_ad_domains_from_easylist
     def optimized_load_ad_domains(path=ad_blocker_mod.easylist_path):
@@ -141,6 +183,10 @@ def patch(ad_blocker_mod):
                 if not line or line.startswith("!"):
                     continue
                 if line.startswith("@@||"):
+                    # Cosmetic-only exceptions (e.g. @@||example.com^$generichide)
+                    # must not whitelist network requests in the Python fallback.
+                    if _is_cosmetic_only_exception(line):
+                        continue
                     domain = _normalize_rule(line[4:].split("$")[0].split("^")[0])
                     _classify(domain, allow_pure, allow_path, allow_wild)
                 elif line.startswith("||"):
@@ -217,7 +263,8 @@ def patch(ad_blocker_mod):
             url = info.requestUrl().toString()
             first_party_url = info.firstPartyUrl().toString()
 
-            if any(site in first_party_url for site in (getattr(ad_blocker_mod, "disabled_on_sites", []) or [])):
+            disabled_sites = getattr(ad_blocker_mod, "disabled_on_sites", []) or []
+            if any(site and site in first_party_url for site in disabled_sites):
                 return
 
             # User-configured extra allow entries always win.
@@ -230,7 +277,8 @@ def patch(ad_blocker_mod):
                 # $domain/type scoping) natively. Consulting the flattened
                 # Python allow list first would over-allow whole hosts, e.g.
                 # @@||host^$generichide must not unblock network requests.
-                resource_type = ad_blocker_mod.QT_RESOURCE_TYPES.get(info.resourceType(), "other")
+                qt_types = getattr(ad_blocker_mod, "QT_RESOURCE_TYPES", {}) or {}
+                resource_type = qt_types.get(info.resourceType(), "other")
                 result = engine.check_network_urls(
                     url=url,
                     source_url=first_party_url,

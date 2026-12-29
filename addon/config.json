@@ -13,7 +13,7 @@
     "show_donate_button": true,
     "search_engine": "Google",
     "custom_search_url": "https://www.google.com/search?q=",
-    "deep_freeze_seconds": 600,
+    "deep_freeze_seconds": 0,
     "send_multiple_fields": false,
     "enable_card_media": false,
     "enable_explain_cloze": true

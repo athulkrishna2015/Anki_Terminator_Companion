@@ -112,14 +112,23 @@ class GeneralTab(QWidget):
 
         # Multiple Fields Toggle
         self.send_multiple_chk = QCheckBox("Send Multiple Fields to AI")
-        send_multiple_val = False
-        installed_addons = mw.addonManager.allAddons()
+        send_multiple_val = None
+        try:
+            installed_addons = mw.addonManager.allAddons() or []
+        except Exception:
+            installed_addons = []
         for target_id in ["1468920185", "1448033349"]:
             if target_id in installed_addons:
-                cfg = mw.addonManager.getConfig(target_id) or {}
-                if cfg.get("send_multiple_fields", False):
-                    send_multiple_val = True
-                    break
+                try:
+                    cfg = mw.addonManager.getConfig(target_id) or {}
+                    if "send_multiple_fields" in cfg:
+                        send_multiple_val = _cfg_bool(cfg, "send_multiple_fields", False)
+                        if send_multiple_val:
+                            break
+                except Exception:
+                    continue
+        if send_multiple_val is None:
+            send_multiple_val = _cfg_bool(self.config, "send_multiple_fields", False)
         self.send_multiple_chk.setChecked(send_multiple_val)
         self.send_multiple_chk.setToolTip("Concatenates all non-empty fields of the current card and sends them to the AI instead of just the priority field.")
 
@@ -194,7 +203,7 @@ class GeneralTab(QWidget):
             "show_wiki_button": self.show_wiki_chk.isChecked(),
             "show_donate_button": self.show_donate_chk.isChecked(),
             "search_engine": self.search_engine_combo.currentText(),
-            "custom_search_url": self.custom_search_edit.text(),
+            "custom_search_url": self.custom_search_edit.text().strip(),
             "deep_freeze_seconds": self.deep_freeze_sb.value(),
             "send_multiple_fields": self.send_multiple_chk.isChecked()
         }

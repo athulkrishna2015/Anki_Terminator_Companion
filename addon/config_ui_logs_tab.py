@@ -4,10 +4,14 @@ from .logger import companion_logger
 
 TAIL_LINES = 200
 
+
 class LogsTab(QWidget):
+    _log_received = pyqtSignal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setup_ui()
+        self._log_received.connect(self._append_line, Qt.ConnectionType.QueuedConnection)
         companion_logger.register_callback(self.on_log_added)
 
     def setup_ui(self):
@@ -47,47 +51,52 @@ class LogsTab(QWidget):
         QTimer.singleShot(0, self._lazy_load)
 
     def _lazy_load(self):
-        recent = companion_logger.get_recent_logs(TAIL_LINES)
-        self.log_text.setPlainText(recent)
-        self.log_text.moveCursor(QTextCursor.MoveOperation.End)
+        try:
+            recent = companion_logger.get_recent_logs(TAIL_LINES)
+            self.log_text.setPlainText(recent)
+            self.log_text.moveCursor(QTextCursor.MoveOperation.End)
+        except RuntimeError:
+            pass
 
     def refresh_logs(self):
-        self.log_text.clear()
-        recent = companion_logger.get_recent_logs(TAIL_LINES)
-        self.log_text.setPlainText(recent)
-        self.log_text.moveCursor(QTextCursor.MoveOperation.End)
+        try:
+            self.log_text.clear()
+            recent = companion_logger.get_recent_logs(TAIL_LINES)
+            self.log_text.setPlainText(recent)
+            self.log_text.moveCursor(QTextCursor.MoveOperation.End)
+        except RuntimeError:
+            pass
 
     def on_log_added(self, line):
         # Logger callbacks can fire on any thread (e.g. the ad-blocker's
-        # network thread). Widget mutation must happen on the GUI thread.
+        # network thread). Emit a queued Qt signal so widget mutation always
+        # happens on the GUI thread and never falls through off-thread.
         try:
-            app = QApplication.instance()
-            if app is not None and QThread.currentThread() is not app.thread():
-                QMetaObject.invokeMethod(self, "_append_line_qt", Qt.ConnectionType.QueuedConnection, Q_ARG(str, line))
-                return
-        except Exception:
+            self._log_received.emit(line)
+        except RuntimeError:
             pass
-        self._append_line(line)
-
-    @pyqtSlot(str)
-    def _append_line_qt(self, line):
-        self._append_line(line)
 
     def _append_line(self, line):
-        if not line:
-            self.log_text.setPlainText("")
-        else:
-            self.log_text.appendPlainText(line)
-            sb = self.log_text.verticalScrollBar()
-            if sb.value() >= sb.maximum() - 40:
-                self.log_text.moveCursor(QTextCursor.MoveOperation.End)
+        try:
+            if not line:
+                self.log_text.setPlainText("")
+            else:
+                self.log_text.appendPlainText(line)
+                sb = self.log_text.verticalScrollBar()
+                if sb.value() >= sb.maximum() - 40:
+                    self.log_text.moveCursor(QTextCursor.MoveOperation.End)
+        except RuntimeError:
+            pass
 
     def copy_logs(self):
-        clipboard = QGuiApplication.clipboard()
-        if clipboard is None:
-            return
-        clipboard.setText(self.log_text.toPlainText())
-        QToolTip.showText(self.copy_btn.mapToGlobal(QPoint(0, 0)), "Logs copied to clipboard!")
+        try:
+            clipboard = QGuiApplication.clipboard()
+            if clipboard is None:
+                return
+            clipboard.setText(self.log_text.toPlainText())
+            QToolTip.showText(self.copy_btn.mapToGlobal(QPoint(0, 0)), "Logs copied to clipboard!")
+        except RuntimeError:
+            pass
 
     def clear_logs(self):
         companion_logger.clear()
