@@ -206,6 +206,19 @@ def patch(dock_web_view_mod):
     if not hasattr(QClipboard, "_companion_patched"):
         original_setText = QClipboard.setText
         original_setMimeData = QClipboard.setMimeData
+        original_mimeData = QClipboard.mimeData
+
+        def patched_mimeData(self, mode=None):
+            # Qt returns None when the clipboard is empty. The target's
+            # auto_click_v4 does original_data.formats() unguarded, so an
+            # empty clipboard crashes the send with AttributeError before
+            # anything is pasted. Hand back an empty QMimeData instead;
+            # callers that check truthiness/formats() behave the same.
+            if mode is None:
+                result = original_mimeData(self)
+            else:
+                result = original_mimeData(self, mode)
+            return result if result is not None else QMimeData()
 
         def patched_setText(self, text, mode=None):
             if text is not None and is_called_from_target_addon():
@@ -258,6 +271,7 @@ def patch(dock_web_view_mod):
 
         QClipboard.setText = patched_setText
         QClipboard.setMimeData = patched_setMimeData
+        QClipboard.mimeData = patched_mimeData
         QClipboard._companion_patched = True
         companion_logger.log("[Clipboard Patch] Successfully installed QClipboard backup/restore hooks with privacy hints.")
 
