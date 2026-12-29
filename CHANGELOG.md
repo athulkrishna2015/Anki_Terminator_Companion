@@ -2,6 +2,9 @@
 
 All notable changes to the Anki Terminator Companion addon will be documented in this file.
 
+### December 30, 2026 (v2.0.1)
+- **Fixed send crash with an empty clipboard**: Qt's `QClipboard.mimeData()` returns `None` when the clipboard is empty, and Anki Terminator V2's `auto_click_v4` calls `original_data.formats()` unguarded — so with nothing copied, sending a prompt to a v4 provider (Gemini, Bing, Perplexity, Google AI Mode) crashed with `AttributeError: 'NoneType' object has no attribute 'formats'` before anything was pasted. The companion's clipboard hook now returns an empty `QMimeData` instead of `None`. Found and verified by running the companion + target in a real Anki 26.11 install and sending a prompt to Google AI Mode (no login needed) with the clipboard cleared.
+
 ### December 30, 2026 (v2.0.0)
 - **Full integration pass against the latest Anki Terminator V2 (1468920185)**:
   - **v3 providers get lifecycle/media hooks**: ChatGPT, Claude, DeepSeek, Grok, Duck AI, Image FX and OpenEvidence run `auto_prompt_v3.js` directly in `handle_load_finished` (no `auto_click_v2` anymore), bypassing deep-freeze deferral, thaw delay, response monitoring and card-media attach. A `handle_load_finished` wrapper now covers them without double-wrapping the v4 providers (Gemini, Bing, Perplexity, Google AI Mode).
