@@ -2,6 +2,21 @@
 
 All notable changes to the Anki Terminator Companion addon will be documented in this file.
 
+### December 30, 2026 (v2.0.0)
+- **Full integration pass against the latest Anki Terminator V2 (1468920185)**:
+  - **v3 providers get lifecycle/media hooks**: ChatGPT, Claude, DeepSeek, Grok, Duck AI, Image FX and OpenEvidence run `auto_prompt_v3.js` directly in `handle_load_finished` (no `auto_click_v2` anymore), bypassing deep-freeze deferral, thaw delay, response monitoring and card-media attach. A `handle_load_finished` wrapper now covers them without double-wrapping the v4 providers (Gemini, Bing, Perplexity, Google AI Mode).
+  - **Auto-send during review honours multi-field + HTML cleanup**: `load_and_interact` read only the first field from raw note text; it now uses the assembled multi-field, cleaned prompt (`self.last_text`), keeping visibility, throttle and excluded-note-type checks.
+  - **Saving Anki Terminator's own settings no longer crashes** `update_button_names()` on the companion's search control; it is detached during the rename loop and re-attached after.
+  - **`no_auto_press_send_button` is respected**: with auto-send off, the verify/rescue path no longer falls back to generic selectors and clicks Send anyway.
+  - **New providers in the AI dropdown**: OpenEvidence, Image FX and Custom AI, with proper display names; the Donate/Patron button is hidden too.
+  - **Send rescue works on contenteditable composers** (Gemini/ChatGPT/Claude): verification no longer counts the composer's own unsent text as conversation text, so a pasted-but-unsent prompt is actually rescued. Stale rescue/media timers from rapid consecutive sends are cancelled via send-sequence tokens.
+- **Crash and threading fixes**:
+  - Remote-image localization crashed 100% of the time (`UnboundLocalError`, missing `nonlocal`); fixed, with HTML-entity unescaping, MIME validation, a 25 MB cap and clean extensions. Non-base64 `data:` images are supported and unsafe `<img src>` schemes are stripped.
+  - Config-update callbacks no longer overwrite each other (ad-blocker vs AI-Hints) — shared fan-out registration.
+  - Logs tab updates are marshalled to the GUI thread via a queued signal instead of off-thread widget mutation; log deque access is locked and the queue is bounded.
+  - `deep_freeze_seconds` default aligned to 0 (disabled) in `config.json`.
+- **Hardening**: ad-blocker IP-literal/query-string/trailing-slash rule handling, path rules anchored to the start of the path with literal `?`/`[...]` matching, cosmetic-only exceptions filtered from the fallback allowlist; word-boundary-aware standalone-text replacement (accented Latin/Cyrillic/Greek, substring for spaceless scripts), LaTeX `\\^x` no longer corrupted to `\hat{x}`; clipboard hooks hardened (privacy formats excluded, None/empty guards); unified address-bar URL resolution (localhost, IPs, schemes, `%s` templates, numeric/dot-prefixed searches); deleted-widget guards across timers/resize/signals; deterministic `.ankiaddon` packaging and normalized version handling in `bump.py`.
+
 ### December 15, 2026 (v1.9.5)
 - **Fixed crash on Reload (NameError)**: `reload_preserving_scroll` was accidentally removed during dead-code cleanup; restored with proper scroll capture/restore using the existing deep-restore machinery.
 - **Fixed random page refresh after inactivity**: the "Deep Idle Memory Free" feature (unload to `about:blank` after 600s idle, reload on return) was causing disruptive reloads. Now defaults to **0 (disabled)** since system-level OOM protections (`systemd-oomd`, `MemoryHigh`/`MemoryMax`, `zswap`) are in place. Remains configurable in **Tools → Add-ons → Anki Terminator Companion → Config → Deep Idle Memory Free**.
